@@ -1,0 +1,22 @@
+# AuraScribe
+
+> A fast Rust audio and video transcription CLI, MCP server, and agent plugin powered by Gemini Transcribe 1 for speaker-diarized Markdown, custom vocabularies, and compact SQLite hybrid search.
+
+Install: `curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash`
+
+## Docs
+- [README](https://github.com/aunysillyme-dev/aurascribe/blob/main/README.md): Overview, supported audio/video formats, commands, and common questions
+- [Install and configuration](https://github.com/aunysillyme-dev/aurascribe/blob/main/docs/install.md): Binary install, Cargo build, BYOK GEMINI_API_KEY setup, ffmpeg and yt-dlp companions
+- [Supported audio and video formats](https://github.com/aunysillyme-dev/aurascribe/blob/main/docs/formats.md): Complete list of audio/video containers, URLs, X Spaces, podcasts, and custom vocabulary options
+- [MCP server and tool schemas](https://github.com/aunysillyme-dev/aurascribe/blob/main/docs/mcp.md): Embedded stdio MCP server reference for transcribe_media, analyze_audio, search_transcript_index, and get_transcript_section
+
+## Plugins
+- [Anthropic Claude Code plugin](https://github.com/aunysillyme-dev/aurascribe/tree/main/plugins/claude): Claude Code plugin manifest, skill, and stdio MCP config
+- [Google Antigravity plugin](https://github.com/aunysillyme-dev/aurascribe/tree/main/plugins/antigravity): Antigravity plugin manifest, skill, and MCP server config
+- [OpenAI Codex and Agents plugin](https://github.com/aunysillyme-dev/aurascribe/tree/main/plugins/openai): Skill definition, MCP config, and JSON tool schemas
+- [Hermes Agent plugin](https://github.com/aunysillyme-dev/aurascribe/tree/main/plugins/hermes): Hermes skill and stdio MCP configuration
+
+## Reference
+- [AGENTS.md](https://github.com/aunysillyme-dev/aurascribe/blob/main/AGENTS.md): Single-source build, test, and architecture rules for coding agents
+- [CHANGELOG.md](https://github.com/aunysillyme-dev/aurascribe/blob/main/CHANGELOG.md): Release history
+- [SECURITY.md](https://github.com/aunysillyme-dev/aurascribe/blob/main/SECURITY.md): Private vulnerability reporting policy

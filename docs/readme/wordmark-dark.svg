@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="96" viewBox="0 0 960 96" role="img" aria-label="AuraScribe">
+  <rect width="960" height="96" rx="6" fill="#050806" stroke="#1C2E24" stroke-width="1.5"/>
+  <rect x="24" y="24" width="8" height="48" fill="#3DF07A"/>
+  <text x="48" y="56" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" letter-spacing="2" fill="#E2F0E8">AURASCRIBE</text>
+  <text x="48" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" letter-spacing="1.2" fill="#3DF07A">AUDIO &amp; VIDEO TRANSCRIPTION CLI · MCP SERVER · GEMINI TRANSCRIBE 1</text>
+</svg>

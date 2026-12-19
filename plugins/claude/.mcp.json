@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "aurascribe": {
+      "command": "aurascribe",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "GEMINI_API_KEY": "${GEMINI_API_KEY}"
+      }
+    }
+  }
+}

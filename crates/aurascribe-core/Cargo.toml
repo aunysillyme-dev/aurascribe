@@ -1,0 +1,20 @@
+[package]
+name = "aurascribe-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Core Rust library for AuraScribe: Gemini Transcribe 1 chunked diarization, consecutive speaker merging, and compact SQLite hybrid search"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+futures.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

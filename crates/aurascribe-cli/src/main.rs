@@ -1,0 +1,185 @@
+mod mcp;
+
+use anyhow::Result;
+use aurascribe_core::format::OutputFormat;
+use aurascribe_core::gemini::GeminiClient;
+use aurascribe_core::index::TranscriptIndex;
+use aurascribe_core::media::detect_mime;
+use aurascribe_core::pipeline::{run_transcription_pipeline, PipelineConfig};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "aurascribe",
+    version,
+    about = "Fast audio and video transcription CLI and MCP server powered by Gemini Transcribe 1"
+)]
+struct Cli {
+    /// Gemini API key (reads GEMINI_API_KEY from environment by default)
+    #[arg(long, env = "GEMINI_API_KEY", hide_env_values = true, global = true)]
+    api_key: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Transcribe an audio file, video file, YouTube/Loom/Vimeo URL, podcast MP3 URL, or X Space
+    Transcribe {
+        /// Local file path or URL
+        input: String,
+        /// Optional output path (prints to stdout when omitted)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Comma-separated speaker names for attribution and custom vocabulary
+        #[arg(long, value_delimiter = ',')]
+        speakers: Vec<String>,
+        /// Optional path to newline-separated custom vocabulary terms (up to 1,000)
+        #[arg(long)]
+        vocab: Option<PathBuf>,
+        /// Transcription mode: verbatim or smart
+        #[arg(long, default_value = "verbatim")]
+        mode: String,
+        /// Output format: md, txt, json, srt
+        #[arg(long, default_value = "md")]
+        format: String,
+        /// Include line-level timestamps (omitted by default for clean prose)
+        #[arg(long)]
+        timestamps: bool,
+        /// Parallel chunk concurrency (1-6)
+        #[arg(long, default_value_t = 3)]
+        concurrency: usize,
+        /// Optional SQLite index path for 768-dim hybrid semantic search
+        #[arg(long)]
+        index: Option<PathBuf>,
+        /// Embedding vector dimension (default 768; up to 1536)
+        #[arg(long, default_value_t = 768)]
+        embed_dim: usize,
+        /// Override Gemini transcription model
+        #[arg(long, default_value = "gemini-transcribe-1")]
+        model: String,
+        /// Optional title override
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Analyze tone, emotion, emphasis, or ask questions over a recorded audio file
+    Analyze {
+        /// Local audio file path
+        input: PathBuf,
+        /// Question or analysis prompt
+        question: String,
+        /// Gemini audio understanding model
+        #[arg(long, default_value = "gemini-4-hydrogen")]
+        model: String,
+    },
+    /// Hybrid FTS5 + semantic vector search over an AuraScribe SQLite transcript index
+    Search {
+        /// Path to AuraScribe SQLite index
+        index: PathBuf,
+        /// Search query
+        query: String,
+        /// Optional speaker name filter
+        #[arg(long)]
+        speaker: Option<String>,
+        /// Number of results to return
+        #[arg(long, default_value_t = 8)]
+        top_k: usize,
+        /// Output detail level: concise or detailed
+        #[arg(long, default_value = "concise")]
+        response_format: String,
+    },
+    /// Start the embedded JSON-RPC 2.0 stdio MCP server
+    Mcp,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Transcribe {
+            input,
+            out,
+            speakers,
+            vocab,
+            mode,
+            format,
+            timestamps,
+            concurrency,
+            index,
+            embed_dim,
+            model,
+            title,
+        } => {
+            let key = cli.api_key.unwrap_or_default();
+            let client = GeminiClient::new(key)?;
+            let mut vocab_terms = Vec::new();
+            if let Some(vp) = vocab {
+                let txt = tokio::fs::read_to_string(&vp).await?;
+                vocab_terms = txt
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+            }
+            let cfg = PipelineConfig {
+                input,
+                title_override: title,
+                speakers,
+                vocab: vocab_terms,
+                mode,
+                format: OutputFormat::parse(&format)?,
+                include_timestamps: timestamps,
+                concurrency,
+                index_db: index,
+                embed_dim,
+                model,
+            };
+            let res = run_transcription_pipeline(&client, &cfg).await?;
+            if let Some(out_path) = out {
+                tokio::fs::write(&out_path, &res.rendered).await?;
+                eprintln!(
+                    "Wrote {} ({} words, {} merged turns from {} chunks)",
+                    out_path.display(),
+                    res.words,
+                    res.merged_turns,
+                    res.chunks_processed
+                );
+            } else {
+                print!("{}", res.rendered);
+            }
+        }
+        Commands::Analyze { input, question, model } => {
+            let key = cli.api_key.unwrap_or_default();
+            let client = GeminiClient::new(key)?;
+            let bytes = tokio::fs::read(&input).await?;
+            let mime = detect_mime(&input);
+            let ans = client.analyze_audio(&bytes, mime, &question, &model).await?;
+            println!("{ans}");
+        }
+        Commands::Search { index, query, speaker, top_k, response_format } => {
+            let idx = TranscriptIndex::open(&index)?;
+            let qvec = if let Some(key) = cli.api_key.filter(|k| !k.trim().is_empty()) {
+                let client = GeminiClient::new(key)?;
+                client.embed_texts(&[query.clone()], 768).await.ok().and_then(|v| v.into_iter().next())
+            } else {
+                None
+            };
+            let hits = idx.hybrid_search(&query, qvec.as_deref(), speaker.as_deref(), top_k)?;
+            if response_format == "detailed" {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+            } else {
+                for h in hits {
+                    let snippet: String = h.content.chars().take(220).collect();
+                    println!("[doc:{} chunk:{} score:{:.3}] {}: {}", h.document_id, h.chunk_index, h.score, h.speaker, snippet);
+                }
+            }
+        }
+        Commands::Mcp => {
+            mcp::run_stdio_server(cli.api_key).await?;
+        }
+    }
+    Ok(())
+}
