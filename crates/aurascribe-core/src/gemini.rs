@@ -149,7 +149,7 @@ impl GeminiClient {
              Candidate names: {}\n\
              Detected labels: {}\n\n\
              Transcript excerpt:\n{}\n\n\
-             Return ONLY a single JSON object (NOT a JSON array) mapping every detected label to a name from the candidate list or \"<label> (unconfirmed)\" if unsure. Never guess.",
+             Return ONLY a single JSON object (NOT a JSON array) mapping every detected label to: the exact candidate name if high confidence, \"Likely <candidate name>\" if medium confidence, or \"<label> (unconfirmed)\" if unsure. Never invent names.",
             candidate_names.join(", "),
             detected_speakers.join(", "),
             &transcript_excerpt[..transcript_excerpt.len().min(10000)]

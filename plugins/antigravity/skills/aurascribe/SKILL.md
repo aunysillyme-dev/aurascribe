@@ -21,3 +21,6 @@ Use `aurascribe` (CLI or MCP server) whenever the user wants to transcribe or se
   `aurascribe search transcripts.db "<query>" --top-k 8`
 - Analyze tone or ask a direct question about audio:
   `aurascribe analyze <audio_file> "<question>"`
+
+- Transcribe with automatic `<Title> Transcript.md` naming and save a clean 128 kbps `<Title> Audio.mp3` copy:
+  `aurascribe transcribe <input> --save-audio`

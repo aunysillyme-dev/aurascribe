@@ -117,7 +117,7 @@ flowchart LR
 
 - **Transcribe audio, video, or URLs (`aurascribe transcribe`):**
   ```bash
-  aurascribe transcribe https://x.com/i/spaces/SPACE_ID --index archive.db --out space.md
+  aurascribe transcribe https://x.com/i/spaces/SPACE_ID --index archive.db --save-audio
   ```
 - **Smart mode with custom vocabulary (`--mode smart --vocab`):**
   ```bash

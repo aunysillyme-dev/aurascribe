@@ -31,6 +31,10 @@ inputs:
     description: "Optional SQLite hybrid search index path (e.g. transcripts.db)"
     required: false
     default: ""
+  save-audio:
+    description: "Set to true (or an MP3 path) to save a 128 kbps MP3 audio copy"
+    required: false
+    default: ""
   vocab:
     description: "Optional path to a custom vocabulary file (up to 1,000 terms)"
     required: false
@@ -61,9 +65,11 @@ runs:
         AS_FORMAT: ${{ inputs.format }}
         AS_INDEX: ${{ inputs.index }}
         AS_VOCAB: ${{ inputs.vocab }}
+        AS_SAVE_AUDIO: ${{ inputs.save-audio }}
       run: |
         ARGS=(transcribe "$AS_INPUT" --mode "$AS_MODE" --format "$AS_FORMAT" --out "$AS_OUT")
         [ -n "$AS_SPEAKERS" ] && ARGS+=(--speakers "$AS_SPEAKERS")
         [ -n "$AS_INDEX" ] && ARGS+=(--index "$AS_INDEX")
         [ -n "$AS_VOCAB" ] && ARGS+=(--vocab "$AS_VOCAB")
+        if [ "$AS_SAVE_AUDIO" = "true" ]; then ARGS+=(--save-audio); elif [ -n "$AS_SAVE_AUDIO" ]; then ARGS+=(--save-audio "$AS_SAVE_AUDIO"); fi
         aurascribe "${ARGS[@]}"

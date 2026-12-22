@@ -30,9 +30,12 @@ enum Commands {
     Transcribe {
         /// Local file path or URL
         input: String,
-        /// Optional output path (prints to stdout when omitted)
+        /// Output file or directory path (defaults to "<Title> Transcript.<ext>"; pass "-" for stdout)
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Also save a clean 128 kbps MP3 audio copy (defaults to "<Title> Audio.mp3" when no path is given)
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        save_audio: Option<PathBuf>,
         /// Comma-separated speaker names for attribution and custom vocabulary
         #[arg(long, value_delimiter = ',')]
         speakers: Vec<String>,
@@ -102,6 +105,7 @@ async fn main() -> Result<()> {
         Commands::Transcribe {
             input,
             out,
+            save_audio,
             speakers,
             vocab,
             mode,
@@ -136,9 +140,23 @@ async fn main() -> Result<()> {
                 index_db: index,
                 embed_dim,
                 model,
+                save_audio,
             };
             let res = run_transcription_pipeline(&client, &cfg).await?;
-            if let Some(out_path) = out {
+            let to_stdout = out.as_ref().map(|p| p.as_os_str() == "-").unwrap_or(false);
+            if to_stdout {
+                print!("{}", res.rendered);
+            } else {
+                let out_path = match out {
+                    Some(p) if p.is_dir() => p.join(&res.default_filename),
+                    Some(p) => p,
+                    None => PathBuf::from(&res.default_filename),
+                };
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                }
                 tokio::fs::write(&out_path, &res.rendered).await?;
                 eprintln!(
                     "Wrote {} ({} words, {} merged turns from {} chunks)",
@@ -147,8 +165,9 @@ async fn main() -> Result<()> {
                     res.merged_turns,
                     res.chunks_processed
                 );
-            } else {
-                print!("{}", res.rendered);
+            }
+            if let Some(ap) = &res.audio_path {
+                eprintln!("Saved MP3 audio to {}", ap.display());
             }
         }
         Commands::Analyze { input, question, model } => {

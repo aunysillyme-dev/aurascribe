@@ -296,3 +296,49 @@ pub fn prepare_chunks(input: &Path, work_dir: &Path) -> Result<Vec<(PathBuf, Str
     chunks.sort();
     Ok(chunks.into_iter().map(|p| (p, "audio/mp3".to_string())).collect())
 }
+
+
+pub fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let is_mp3 = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mp3"))
+        .unwrap_or(false);
+    if is_mp3 {
+        std::fs::copy(source_path, dest_path)
+            .with_context(|| format!("Failed to copy MP3 audio to {}", dest_path.display()))?;
+        return Ok(());
+    }
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-y",
+            "-i",
+        ])
+        .arg(source_path)
+        .args([
+            "-map",
+            "0:a:0",
+            "-map_metadata",
+            "-1",
+            "-vn",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+        ])
+        .arg(dest_path)
+        .status()
+        .context("ffmpeg is required to export --save-audio as MP3")?;
+    if !status.success() {
+        return Err(anyhow!("ffmpeg failed to export MP3 audio to {}", dest_path.display()));
+    }
+    Ok(())
+}

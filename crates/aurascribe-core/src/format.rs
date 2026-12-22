@@ -158,6 +158,141 @@ pub fn render_transcript(
     }
 }
 
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartSection {
+    pub part_number: usize,
+    pub time_range: String,
+    pub speaker_map: Vec<(String, String)>,
+    pub turns: Vec<Turn>,
+}
+
+pub struct NamedTranscriptMeta<'a> {
+    pub title: &'a str,
+    pub source: &'a str,
+    pub model: &'a str,
+    pub candidate_speakers: &'a [String],
+    pub parts: &'a [PartSection],
+    pub high_confidence: usize,
+    pub medium_confidence: usize,
+    pub unconfirmed: usize,
+}
+
+pub fn sanitize_filename_title(title: &str) -> String {
+    let cleaned: String = title
+        .replace("\u{2014}", " - ")
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' => '-',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "Recording".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn default_transcript_filename(title: &str, format: OutputFormat) -> String {
+    let ext = match format {
+        OutputFormat::Markdown => "md",
+        OutputFormat::Text => "txt",
+        OutputFormat::Json => "json",
+        OutputFormat::Srt => "srt",
+    };
+    format!("{} Transcript.{ext}", sanitize_filename_title(title))
+}
+
+pub fn default_audio_filename(title: &str) -> String {
+    format!("{} Audio.mp3", sanitize_filename_title(title))
+}
+
+pub fn format_hms(total_secs: u64) -> String {
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+pub fn render_named_transcript(
+    meta: &NamedTranscriptMeta<'_>,
+    all_turns: &[Turn],
+    format: OutputFormat,
+    include_timestamps: bool,
+) -> anyhow::Result<String> {
+    if format != OutputFormat::Markdown {
+        return render_transcript(meta.title, meta.source, meta.model, all_turns, format, include_timestamps);
+    }
+
+    let clean_title = meta.title.replace("\u{2014}", " - ");
+    let mut out = String::new();
+    out.push_str(&format!("# {clean_title} - Named Transcript\n\n"));
+    out.push_str(&format!("- **Source:** {}\n", meta.source));
+    if !meta.candidate_speakers.is_empty() {
+        out.push_str(&format!("- **Speakers / Roster:** {}\n", meta.candidate_speakers.join(", ")));
+    }
+    let seg_count = meta.parts.len().max(1);
+    if seg_count > 1 {
+        out.push_str(&format!("- **Segments:** {seg_count} x 14-minute segments\n"));
+    }
+    if !meta.candidate_speakers.is_empty() {
+        out.push_str(&format!(
+            "- **Transcription:** `{}` | **Speaker attribution:** Transcript-based matching against {} candidate speakers\n",
+            meta.model,
+            meta.candidate_speakers.len()
+        ));
+        let total_slots = meta.high_confidence + meta.medium_confidence + meta.unconfirmed;
+        if total_slots > 0 {
+            out.push_str(&format!(
+                "- **Attribution coverage:** {} high-confidence, {} medium-confidence (`Likely ...`), {} unconfirmed speaker slots across {} {}\n",
+                meta.high_confidence,
+                meta.medium_confidence,
+                meta.unconfirmed,
+                seg_count,
+                if seg_count == 1 { "part" } else { "parts" }
+            ));
+        }
+    } else {
+        out.push_str(&format!(
+            "- **Transcription:** `{}` (speaker-diarized, consecutive turns grouped)\n",
+            meta.model
+        ));
+    }
+    out.push_str("\n---\n\n");
+
+    let multi_part = meta.parts.len() > 1;
+    for part in meta.parts {
+        if multi_part {
+            out.push_str(&format!("## Part {} ({})\n\n", part.part_number, part.time_range));
+        }
+        if !part.speaker_map.is_empty() {
+            let legend: Vec<String> = part
+                .speaker_map
+                .iter()
+                .map(|(k, v)| format!("{k} -> {v}"))
+                .collect();
+            if multi_part {
+                out.push_str(&format!("> **Speakers in Part {}:** {}\n\n", part.part_number, legend.join(" | ")));
+            } else {
+                out.push_str(&format!("> **Speakers:** {}\n\n", legend.join(" | ")));
+            }
+        }
+        for t in &part.turns {
+            if include_timestamps {
+                if let (Some(s), Some(e)) = (&t.start, &t.end) {
+                    out.push_str(&format!("**{}** `[{s} - {e}]`: {}\n\n", t.speaker, t.text));
+                    continue;
+                }
+            }
+            out.push_str(&format!("**{}:** {}\n\n", t.speaker, t.text));
+        }
+    }
+
+    Ok(out.trim_end().to_string() + "\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +313,45 @@ mod tests {
         let md = render_transcript("Demo", "sample.mp3", "gemini-transcribe-1", &merged, OutputFormat::Markdown, false).unwrap();
         assert!(!md.contains("[00:01.00"));
         assert!(md.contains("**Auny:** Hello there. Welcome back!"));
+        assert!(!md.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn named_transcript_and_default_filenames() {
+        assert_eq!(
+            default_transcript_filename("The Salon | AI", OutputFormat::Markdown),
+            "The Salon | AI Transcript.md"
+        );
+        assert_eq!(
+            default_audio_filename("The Salon | AI"),
+            "The Salon | AI Audio.mp3"
+        );
+        let parts = vec![PartSection {
+            part_number: 1,
+            time_range: "00:00:00 - 00:14:00".to_string(),
+            speaker_map: vec![("Speaker 1".to_string(), "Auny".to_string())],
+            turns: vec![Turn {
+                speaker: "Auny".to_string(),
+                text: "Hello world.".to_string(),
+                start: Some("00:00".to_string()),
+                end: Some("00:02".to_string()),
+            }],
+        }];
+        let roster = vec!["Auny".to_string()];
+        let meta = NamedTranscriptMeta {
+            title: "The Salon | AI",
+            source: "https://x.com/i/spaces/123",
+            model: "gemini-transcribe-1",
+            candidate_speakers: &roster,
+            parts: &parts,
+            high_confidence: 1,
+            medium_confidence: 0,
+            unconfirmed: 0,
+        };
+        let md = render_named_transcript(&meta, &parts[0].turns, OutputFormat::Markdown, false).unwrap();
+        assert!(md.contains("# The Salon | AI - Named Transcript"));
+        assert!(md.contains("> **Speakers:** Speaker 1 -> Auny"));
+        assert!(md.contains("**Auny:** Hello world."));
         assert!(!md.contains('\u{2014}'));
     }
 }

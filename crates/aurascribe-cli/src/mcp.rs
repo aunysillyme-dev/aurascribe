@@ -62,7 +62,8 @@ pub async fn run_stdio_server(api_key: Option<String>) -> Result<()> {
                                     "mode": { "type": "string", "enum": ["verbatim", "smart"], "default": "verbatim" },
                                     "format": { "type": "string", "enum": ["md", "txt", "json", "srt"], "default": "md" },
                                     "timestamps": { "type": "boolean", "default": false },
-                                    "out": { "type": "string", "description": "Optional output file path" },
+                                    "out": { "type": "string", "description": "Optional output file or directory path (defaults to <Title> Transcript.<ext>)" },
+                                    "save_audio": { "type": "string", "description": "Optional MP3 output path (or empty string / true for <Title> Audio.mp3)" },
                                     "index_db": { "type": "string", "description": "Optional SQLite index path for hybrid semantic search" },
                                     "response_format": { "type": "string", "enum": ["concise", "detailed"], "default": "concise" }
                                 },
@@ -174,6 +175,10 @@ async fn dispatch_tool(name: &str, args: &Value, cli_key: Option<&str>) -> Resul
                 index_db: args["index_db"].as_str().map(PathBuf::from),
                 embed_dim: 768,
                 model: "gemini-transcribe-1".to_string(),
+                save_audio: args.get("save_audio").and_then(|v| {
+                    if v.as_bool() == Some(true) { Some(PathBuf::new()) }
+                    else { v.as_str().map(PathBuf::from) }
+                }),
             };
             let res = run_transcription_pipeline(&client, &cfg).await?;
             if let Some(out) = args["out"].as_str() {

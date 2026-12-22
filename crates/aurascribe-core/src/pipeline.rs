@@ -5,10 +5,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use tempfile::TempDir;
 
-use crate::format::{merge_consecutive_turns, parse_raw_turns, render_transcript, OutputFormat, Turn};
+use crate::format::{
+    default_audio_filename, default_transcript_filename, format_hms, merge_consecutive_turns,
+    parse_raw_turns, render_named_transcript, NamedTranscriptMeta, OutputFormat, PartSection, Turn,
+};
 use crate::gemini::{GeminiClient, TranscribeOptions};
 use crate::index::TranscriptIndex;
-use crate::media::{prepare_chunks, resolve_input};
+use crate::media::{export_audio_mp3, prepare_chunks, resolve_input};
 
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
@@ -23,11 +26,13 @@ pub struct PipelineConfig {
     pub index_db: Option<PathBuf>,
     pub embed_dim: usize,
     pub model: String,
+    pub save_audio: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PipelineResult {
     pub title: String,
+    pub default_filename: String,
     pub source: String,
     pub chunks_processed: usize,
     pub raw_turns: usize,
@@ -35,6 +40,7 @@ pub struct PipelineResult {
     pub words: usize,
     pub rendered: String,
     pub indexed_doc_id: Option<i64>,
+    pub audio_path: Option<PathBuf>,
 }
 
 pub async fn run_transcription_pipeline(
@@ -44,6 +50,20 @@ pub async fn run_transcription_pipeline(
     let tmp = TempDir::new()?;
     let resolved = resolve_input(&cfg.input, tmp.path()).await?;
     let title = cfg.title_override.clone().unwrap_or(resolved.title);
+    let default_filename = default_transcript_filename(&title, cfg.format);
+
+    let mut audio_path = None;
+    if let Some(requested_audio) = &cfg.save_audio {
+        let dest = if requested_audio.as_os_str().is_empty() {
+            PathBuf::from(default_audio_filename(&title))
+        } else if requested_audio.is_dir() {
+            requested_audio.join(default_audio_filename(&title))
+        } else {
+            requested_audio.clone()
+        };
+        export_audio_mp3(&resolved.local_audio_path, &dest)?;
+        audio_path = Some(dest);
+    }
 
     let mut candidate_speakers = cfg.speakers.clone();
     for s in resolved.candidate_speakers {
@@ -95,9 +115,13 @@ pub async fn run_transcription_pipeline(
     results.sort_by_key(|(idx, _)| *idx);
 
     let mut all_turns: Vec<Turn> = Vec::new();
+    let mut parts: Vec<PartSection> = Vec::new();
     let mut raw_turns_count = 0usize;
+    let mut high_confidence = 0usize;
+    let mut medium_confidence = 0usize;
+    let mut unconfirmed = 0usize;
 
-    for (_idx, raw_text) in results {
+    for (idx, raw_text) in results {
         let turns = parse_raw_turns(&raw_text);
         raw_turns_count += turns.len();
         let detected: Vec<String> = turns
@@ -116,15 +140,47 @@ pub async fn run_transcription_pipeline(
             HashMap::new()
         };
 
+        let mut ordered_map: Vec<(String, String)> = Vec::new();
+        for label in &detected {
+            if let Some(mapped) = spk_map.get(label) {
+                if mapped.to_lowercase().contains("unconfirmed") {
+                    unconfirmed += 1;
+                } else if mapped.starts_with("Likely ") {
+                    medium_confidence += 1;
+                } else {
+                    high_confidence += 1;
+                }
+                ordered_map.push((label.clone(), mapped.clone()));
+            } else if !candidate_speakers.is_empty() {
+                unconfirmed += 1;
+            }
+        }
+
         let chunk_merged = merge_consecutive_turns(&turns, &spk_map);
+        let start_sec = (idx as u64) * 14 * 60;
+        let end_sec = ((idx as u64) + 1) * 14 * 60;
+        parts.push(PartSection {
+            part_number: idx + 1,
+            time_range: format!("{} - {}", format_hms(start_sec), format_hms(end_sec)),
+            speaker_map: ordered_map,
+            turns: chunk_merged.clone(),
+        });
         all_turns.extend(chunk_merged);
     }
 
     let final_turns = merge_consecutive_turns(&all_turns, &HashMap::new());
-    let rendered = render_transcript(
-        &title,
-        &cfg.input,
-        &cfg.model,
+    let meta = NamedTranscriptMeta {
+        title: &title,
+        source: &cfg.input,
+        model: &cfg.model,
+        candidate_speakers: &candidate_speakers,
+        parts: &parts,
+        high_confidence,
+        medium_confidence,
+        unconfirmed,
+    };
+    let rendered = render_named_transcript(
+        &meta,
         &final_turns,
         cfg.format,
         cfg.include_timestamps,
@@ -150,6 +206,7 @@ pub async fn run_transcription_pipeline(
 
     Ok(PipelineResult {
         title,
+        default_filename,
         source: cfg.input.clone(),
         chunks_processed: total_chunks,
         raw_turns: raw_turns_count,
@@ -157,5 +214,6 @@ pub async fn run_transcription_pipeline(
         words: rendered.split_whitespace().count(),
         rendered,
         indexed_doc_id,
+        audio_path,
     })
 }
