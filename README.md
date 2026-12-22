@@ -209,7 +209,7 @@ Pass `--speakers "Name One,Name Two"` and an optional newline-separated `--vocab
 Add `--index transcripts.db` when transcribing to store speaker-attributed blocks with FTS5 full-text search and compact 768-dimensional `gemini-embedding-001` vectors. Query anytime with `aurascribe search transcripts.db "your question"`.
 
 ### How do I include timestamps or export SRT subtitles?
-Pass `--timestamps` to include `[start - end]` markers in Markdown or plain text, or pass `--format srt` for subtitle files and `--format json` for structured turn data. SRT output uses hour, minute, second and millisecond timestamps. Long speaker turns are split into shorter captions with estimated timing inside each turn.
+Pass `--timestamps` to include `[start - end]` markers in Markdown or plain text, or pass `--format srt` for subtitle files and `--format json` for structured turn data. SRT output uses hour, minute, second and millisecond timestamps. Long turns with space-separated words are split into shorter captions with estimated timing inside each turn.
 
 
 <p align="center"><img src="docs/readme/divider.svg" alt="" width="960" height="3"></p>

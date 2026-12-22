@@ -5,7 +5,11 @@ fn milliseconds(timestamp: &str) -> Option<u64> {
     let mut fields = timestamp.trim().rsplit(':');
     let seconds = fields.next()?;
     let minutes = fields.next()?.parse::<u64>().ok()?;
-    let hours = fields.next().unwrap_or("0").parse::<u64>().ok()?;
+    let hours = match fields.next() {
+        Some(h) if minutes < 60 => h.parse::<u64>().ok()?,
+        Some(_) => return None,
+        None => 0,
+    };
     if fields.next().is_some() {
         return None;
     }
@@ -44,22 +48,26 @@ pub(crate) fn render(turns: &[Turn]) -> String {
     let mut out = String::new();
     let mut cursor = 0u64;
     let mut number = 0;
-    for turn in turns {
+    for (position, turn) in turns.iter().enumerate() {
         let words: Vec<_> = turn.text.split_whitespace().collect();
         if words.is_empty() {
             continue;
         }
+        let known_end = turn.end.as_deref().and_then(milliseconds);
         let start = turn
             .start
             .as_deref()
             .and_then(milliseconds)
-            .unwrap_or(cursor);
-        let end = turn
-            .end
-            .as_deref()
-            .and_then(milliseconds)
-            .filter(|end| *end > start)
-            .unwrap_or_else(|| start.saturating_add(5000));
+            .unwrap_or_else(|| cursor.max(known_end.unwrap_or_default().saturating_sub(5000)));
+        let end = known_end.filter(|end| *end > start).unwrap_or_else(|| {
+            let fallback = start.saturating_add(5000);
+            turns
+                .get(position + 1)
+                .and_then(|next| next.start.as_deref())
+                .and_then(milliseconds)
+                .filter(|next| *next > start)
+                .map_or(fallback, |next| next.min(fallback))
+        });
         let duration = end - start;
         // At most one cue per word and at least one millisecond per cue.
         let count = (words.len() as u64)
@@ -86,7 +94,7 @@ pub(crate) fn render(turns: &[Turn]) -> String {
             )
             .unwrap();
         }
-        cursor = end;
+        cursor = cursor.max(end);
     }
     out
 }
@@ -122,5 +130,44 @@ mod tests {
     fn splits_a_monologue_without_dropping_words_or_time() {
         let out = render(&[turn(Some("00:00"), Some("00:13"), "A B C D E F")]);
         assert_eq!(out, "1\n00:00:00,000 --> 00:00:04,333\nGuest: A B\n\n2\n00:00:04,333 --> 00:00:08,666\nGuest: C D\n\n3\n00:00:08,666 --> 00:00:13,000\nGuest: E F\n\n");
+    }
+
+    #[test]
+    fn fallback_does_not_cover_the_next_speaker() {
+        for end in [Some("00:06"), Some("bad"), None] {
+            let cues = [
+                turn(Some("00:06"), end, "Yes"),
+                turn(Some("00:07"), Some("00:10"), "Next"),
+            ];
+            let out = crate::format::render_transcript(
+                "T",
+                "a.wav",
+                "model",
+                &cues,
+                crate::format::OutputFormat::Srt,
+                false,
+            )
+            .unwrap();
+            assert!(out.contains("00:00:06,000 --> 00:00:07,000"));
+        }
+        assert_eq!(milliseconds("01:75:00"), None);
+        assert_eq!(milliseconds("00:60"), None);
+        let out = render(&[turn(Some("bad"), Some("10:00"), "Hello")]);
+        assert!(out.contains("00:09:55,000 --> 00:10:00,000"));
+    }
+
+    #[test]
+    fn splits_dense_speech_and_keeps_the_latest_end() {
+        let out = render(&[
+            turn(
+                Some("00:00"),
+                Some("00:05"),
+                "1 2 3 4 5 6 7 8 9 10 11 12 13",
+            ),
+            turn(Some("00:02"), Some("00:03"), "Right"),
+            turn(None, None, "After"),
+        ]);
+        assert!(out.contains("2\n00:00:02,500 --> 00:00:05,000"));
+        assert!(out.contains("4\n00:00:05,000 --> 00:00:10,000"));
     }
 }
