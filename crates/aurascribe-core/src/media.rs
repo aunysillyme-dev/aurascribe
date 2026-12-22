@@ -335,15 +335,22 @@ pub fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
 
     // Write to a temporary file in the destination directory, then rename into
     // place so a failed encode or copy never leaves a truncated destination.
-    let temp_path = dest_path.with_extension("part");
+    let mut temp_name = dest_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("aurascribe-audio.mp3"));
+    temp_name.push(".part");
+    let temp_path = dest_path.with_file_name(temp_name);
     let is_mp3 = source_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("mp3"))
         .unwrap_or(false);
     if is_mp3 {
-        std::fs::copy(source_path, &temp_path)
-            .with_context(|| format!("Failed to copy MP3 audio to {}", dest_path.display()))?;
+        if let Err(e) = std::fs::copy(source_path, &temp_path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(e).with_context(|| format!("Failed to copy MP3 audio to {}", dest_path.display()));
+        }
     } else {
         let status = Command::new("ffmpeg")
             .args([
@@ -364,6 +371,9 @@ pub fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
                 "libmp3lame",
                 "-b:a",
                 "128k",
+                // The temporary name ends in .part, so name the container explicitly.
+                "-f",
+                "mp3",
             ])
             .arg(&temp_path)
             .status()

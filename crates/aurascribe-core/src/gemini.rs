@@ -329,10 +329,9 @@ fn truncate_at_char_boundary(text: &str, max_bytes: usize) -> &str {
 
 fn transcription_mode_object(mode: &str) -> Value {
     if mode == "smart" {
-        return json!({
-            "type": "smart",
-            "timestamp_granularities": ["word"],
-        });
+        // The API rejects both diarization_mode and timestamp_granularities
+        // for smart mode (HTTP 400 "Unknown parameter"), so send the type only.
+        return json!({ "type": "smart" });
     }
     json!({
         "type": mode,
@@ -501,7 +500,7 @@ mod tests {
         let m = transcription_mode_object("smart");
         assert_eq!(m["type"], "smart");
         assert!(m.get("diarization_mode").is_none());
-        assert_eq!(m["timestamp_granularities"], json!(["word"]));
+        assert!(m.get("timestamp_granularities").is_none());
     }
 
     #[test]
