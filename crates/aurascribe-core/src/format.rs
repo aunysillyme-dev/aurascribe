@@ -130,15 +130,7 @@ pub fn render_transcript(
             }
             Ok(out.trim_end().to_string() + "\n")
         }
-        OutputFormat::Srt => {
-            let mut out = String::new();
-            for (idx, t) in turns.iter().enumerate() {
-                let s = t.start.as_deref().unwrap_or("00:00:00,000");
-                let e = t.end.as_deref().unwrap_or("00:00:05,000");
-                out.push_str(&format!("{}\n{} --> {}\n{}: {}\n\n", idx + 1, s, e, t.speaker, t.text));
-            }
-            Ok(out.trim_end().to_string() + "\n")
-        }
+        OutputFormat::Srt => Ok(crate::subrip::render(turns)),
         OutputFormat::Markdown => {
             let mut out = String::new();
             out.push_str(&format!("# {clean_title}\n\n"));
