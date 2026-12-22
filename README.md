@@ -30,6 +30,11 @@ curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scr
 
 **For agents:** Read [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), or launch the embedded stdio MCP server with `aurascribe mcp`.
 
+<p align="center">
+  <img src="docs/aurascribe-trailer.gif" alt="AuraScribe transcribing an X Space into speaker-named Markdown and searching it in milliseconds" width="880">
+</p>
+
+
 
 <p align="center"><img src="docs/readme/divider.svg" alt="" width="960" height="3"></p>
 

@@ -29,7 +29,8 @@
     "AGENTS.md",
     "CLAUDE.md",
     "docs/",
-    "plugins/"
+    "plugins/",
+    "!docs/aurascribe-trailer.gif"
   ],
   "keywords": [
     "antigravity-plugin",
