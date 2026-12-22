@@ -2,6 +2,12 @@
 
 All notable changes to AuraScribe are documented in this file.
 
+## [0.1.1] - 2026-12-22
+
+### Added
+- Antigravity plugin `displayName`, SVG icon (`assets/logo.svg`), `suggestedPrompts`, and plugin `README.md`.
+- Prebuilt GitHub Release binaries for macOS (ARM64 + x64) and Linux (x64 + ARM64) with manual `workflow_dispatch` support.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added
