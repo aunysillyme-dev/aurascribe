@@ -6,7 +6,7 @@ use aurascribe_core::gemini::GeminiClient;
 use aurascribe_core::index::TranscriptIndex;
 use aurascribe_core::media::detect_mime;
 use aurascribe_core::pipeline::{run_transcription_pipeline, PipelineConfig};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -24,6 +24,26 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+enum TranscribeMode {
+    #[default]
+    Verbatim,
+    Smart,
+}
+
+fn mode_str(mode: &TranscribeMode) -> &'static str {
+    match mode {
+        TranscribeMode::Verbatim => "verbatim",
+        TranscribeMode::Smart => "smart",
+    }
+}
+
+fn parse_save_audio_value(s: &str) -> Result<PathBuf, String> {
+    // An empty value (bare --save-audio) is the "use the default name" sentinel
+    // that the pipeline already understands.
+    Ok(PathBuf::from(s))
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Transcribe an audio file, video file, YouTube/Loom/Vimeo URL, podcast MP3 URL, or X Space
@@ -34,7 +54,7 @@ enum Commands {
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Also save a clean 128 kbps MP3 audio copy (defaults to "<Title> Audio.mp3" when no path is given)
-        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_parser = parse_save_audio_value)]
         save_audio: Option<PathBuf>,
         /// Comma-separated speaker names for attribution and custom vocabulary
         #[arg(long, value_delimiter = ',')]
@@ -43,8 +63,8 @@ enum Commands {
         #[arg(long)]
         vocab: Option<PathBuf>,
         /// Transcription mode: verbatim or smart
-        #[arg(long, default_value = "verbatim")]
-        mode: String,
+        #[arg(long, value_enum, default_value_t = TranscribeMode::Verbatim)]
+        mode: TranscribeMode,
         /// Output format: md, txt, json, srt
         #[arg(long, default_value = "md")]
         format: String,
@@ -133,7 +153,7 @@ async fn main() -> Result<()> {
                 title_override: title,
                 speakers,
                 vocab: vocab_terms,
-                mode,
+                mode: mode_str(&mode).to_string(),
                 format: OutputFormat::parse(&format)?,
                 include_timestamps: timestamps,
                 concurrency,
@@ -204,4 +224,70 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_transcribe(args: &[&str]) -> Commands {
+        let mut full = vec!["aurascribe", "transcribe"];
+        full.extend_from_slice(args);
+        Cli::try_parse_from(&full).unwrap().command
+    }
+
+    #[test]
+    fn bare_save_audio_flag_parses() {
+        let cmd = parse_transcribe(&["in.mp4", "--save-audio"]);
+        match cmd {
+            Commands::Transcribe { save_audio, .. } => {
+                // Bare flag means "use the default name": present but empty.
+                assert_eq!(save_audio, Some(PathBuf::from("")));
+            }
+            _ => panic!("expected transcribe"),
+        }
+    }
+
+    #[test]
+    fn bare_save_audio_before_other_flag_parses() {
+        let cmd = parse_transcribe(&["in.mp4", "--save-audio", "--out", "x.md"]);
+        match cmd {
+            Commands::Transcribe { save_audio, out, .. } => {
+                assert_eq!(save_audio, Some(PathBuf::from("")));
+                assert_eq!(out.unwrap().to_str().unwrap(), "x.md");
+            }
+            _ => panic!("expected transcribe"),
+        }
+    }
+
+    #[test]
+    fn save_audio_with_explicit_path_parses() {
+        let cmd = parse_transcribe(&["in.mp4", "--save-audio", "a.mp3"]);
+        match cmd {
+            Commands::Transcribe { save_audio, .. } => {
+                assert_eq!(save_audio.unwrap().to_str().unwrap(), "a.mp3");
+            }
+            _ => panic!("expected transcribe"),
+        }
+    }
+
+    #[test]
+    fn mode_rejects_unknown_values() {
+        let full = vec!["aurascribe", "transcribe", "in.mp4", "--mode", "banana"];
+        assert!(Cli::try_parse_from(&full).is_err());
+    }
+
+    #[test]
+    fn mode_accepts_smart_and_verbatim() {
+        let full = vec!["aurascribe", "transcribe", "in.mp4", "--mode", "smart"];
+        match Cli::try_parse_from(&full).unwrap().command {
+            Commands::Transcribe { mode, .. } => assert_eq!(mode_str(&mode), "smart"),
+            _ => panic!("expected transcribe"),
+        }
+        let full = vec!["aurascribe", "transcribe", "in.mp4", "--mode", "verbatim"];
+        match Cli::try_parse_from(&full).unwrap().command {
+            Commands::Transcribe { mode, .. } => assert_eq!(mode_str(&mode), "verbatim"),
+            _ => panic!("expected transcribe"),
+        }
+    }
 }

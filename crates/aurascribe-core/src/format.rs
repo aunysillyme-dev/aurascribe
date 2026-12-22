@@ -201,6 +201,51 @@ pub fn default_audio_filename(title: &str) -> String {
     format!("{} Audio.mp3", sanitize_filename_title(title))
 }
 
+pub fn parse_timestamp_secs(ts: &str) -> Option<u64> {
+    let whole = ts.trim().split(['.', ',']).next()?;
+    let nums: Vec<u64> = whole
+        .split(':')
+        .map(|p| p.trim().parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    match nums.as_slice() {
+        [m, s] => Some(m * 60 + s),
+        [h, m, s] => Some(h * 3600 + m * 60 + s),
+        _ => None,
+    }
+}
+
+pub fn format_timestamp_secs(total_secs: u64) -> String {
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+pub fn shift_turn_timestamps(turns: &[Turn], offset_secs: u64) -> Vec<Turn> {
+    if offset_secs == 0 {
+        return turns.to_vec();
+    }
+    let shift = |ts: &Option<String>| {
+        ts.as_deref()
+            .and_then(parse_timestamp_secs)
+            .map(|secs| format_timestamp_secs(secs + offset_secs))
+            .or_else(|| ts.clone())
+    };
+    turns
+        .iter()
+        .map(|t| Turn {
+            speaker: t.speaker.clone(),
+            text: t.text.clone(),
+            start: shift(&t.start),
+            end: shift(&t.end),
+        })
+        .collect()
+}
+
 pub fn format_hms(total_secs: u64) -> String {
     let h = total_secs / 3600;
     let m = (total_secs % 3600) / 60;
@@ -306,6 +351,30 @@ mod tests {
         assert!(!md.contains("[00:01.00"));
         assert!(md.contains("**Auny:** Hello there. Welcome back!"));
         assert!(!md.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn shifts_chunk_turn_timestamps_by_offset() {
+        let raw = "[00:00 - 00:10] Speaker 1: Hello.\n[00:10 - 00:20] Speaker 2: Hi.";
+        let turns = parse_raw_turns(raw);
+        let shifted = shift_turn_timestamps(&turns, 840);
+        assert_eq!(shifted[0].start.as_deref(), Some("14:00"));
+        assert_eq!(shifted[0].end.as_deref(), Some("14:10"));
+        assert_eq!(shifted[1].end.as_deref(), Some("14:20"));
+        // A zero offset leaves the strings untouched.
+        let same = shift_turn_timestamps(&turns, 0);
+        assert_eq!(same[0].start.as_deref(), Some("00:00"));
+        assert_eq!(same[0].end.as_deref(), Some("00:10"));
+    }
+
+    #[test]
+    fn timestamp_render_and_parse_handle_hours() {
+        assert_eq!(format_timestamp_secs(5 * 840 + 30), "1:10:30");
+        assert_eq!(format_timestamp_secs(3600), "1:00:00");
+        assert_eq!(format_timestamp_secs(59 * 60 + 59), "59:59");
+        assert_eq!(parse_timestamp_secs("14:00"), Some(840));
+        assert_eq!(parse_timestamp_secs("1:10:30"), Some(4230));
+        assert_eq!(parse_timestamp_secs("00:30"), Some(30));
     }
 
     #[test]
