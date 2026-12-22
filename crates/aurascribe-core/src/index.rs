@@ -221,9 +221,11 @@ impl TranscriptIndex {
 }
 
 fn sanitize_fts_query(q: &str) -> String {
-    q.split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(|word| format!(r#""{word}""#))
+    // Quote each term as a phrase. FTS5 then uses its own tokenizer for both
+    // indexing and lookup, keeping parts of a contraction together.
+    q.split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .map(|word| format!(r#""{}""#, word.replace('"', r#""""#)))
         .collect::<Vec<_>>()
         .join(" OR ")
 }
@@ -312,12 +314,31 @@ mod tests {
     }
 
     #[test]
+    fn punctuation_does_not_create_independent_fragments() {
+        let tmp = NamedTempFile::new().unwrap();
+        let mut idx = TranscriptIndex::open(tmp.path()).unwrap();
+        let turns = [
+            turn("Guest", "don't follow-up résumé"),
+            turn("Host", "can't keep up"),
+        ];
+        idx.insert_document("Episode", "e.wav", "model", &turns, None).unwrap();
+        for q in ["don't", "follow-up", "re\u{301}sume\u{301}", r#""follow-up""#] {
+            let hits = idx.hybrid_search(q, None, None, 5).unwrap();
+            assert_eq!(hits.len(), 1, "{q}");
+            assert_eq!(hits[0].speaker, "Guest");
+        }
+    }
+
+    #[test]
     fn respects_the_stored_embedding_dimension() {
         let tmp = NamedTempFile::new().unwrap();
         let mut idx = TranscriptIndex::open(tmp.path()).unwrap();
         let turns = [turn("Host", "example")];
+        idx.insert_document("Text", "text.wav", "model", &[turn("Guest", "other")], None).unwrap();
         idx.insert_document("A", "a.wav", "model", &turns, Some(&[vec![1.0; 3]])).unwrap();
         assert_eq!(idx.embedding_dim().unwrap(), Some(3));
+        assert_eq!(idx.hybrid_search("other", None, None, 5).unwrap().len(), 1);
+        assert_eq!(idx.hybrid_search("example", Some(&[1.0; 3]), None, 5).unwrap().len(), 1);
         assert!(idx.insert_document("B", "b.wav", "model", &turns, Some(&[vec![1.0; 2]])).is_err());
         assert!(idx.hybrid_search("example", Some(&[1.0; 2]), None, 1).is_err());
         assert_eq!(idx.hybrid_search("example", None, None, 5).unwrap().len(), 1);
