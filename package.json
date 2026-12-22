@@ -1,6 +1,6 @@
 {
   "name": "aurascribe",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Fast audio and video transcription CLI and MCP server powered by Gemini Transcribe 1: speaker diarization, clean Markdown, hybrid search, and agent plugins.",
   "license": "MIT",
   "author": "Auny (@AunySillyMe)",
