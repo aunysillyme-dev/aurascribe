@@ -48,11 +48,12 @@ pub(crate) fn render(turns: &[Turn]) -> String {
     let mut out = String::new();
     let mut cursor = 0u64;
     let mut cues = Vec::new();
-    let mut anchors = turns
+    let mut previous_estimate: Option<(u64, u64)> = None;
+    let anchors: Vec<_> = turns
         .iter()
         .enumerate()
         .filter_map(|(i, turn)| Some((i, milliseconds(turn.start.as_deref()?)?)))
-        .peekable();
+        .collect();
     for (position, turn) in turns.iter().enumerate() {
         let words: Vec<_> = turn.text.split_whitespace().collect();
         if words.is_empty() {
@@ -62,21 +63,27 @@ pub(crate) fn render(turns: &[Turn]) -> String {
         let known_start = turn.start.as_deref().and_then(milliseconds);
         let mut start = known_start
             .unwrap_or_else(|| cursor.max(known_end.unwrap_or_default().saturating_sub(5000)));
-        let end = known_end.filter(|end| *end > start).unwrap_or_else(|| {
-            // Several short turns may have the same rounded time. Divide the
-            // available gap among them, also allowing for untimed turns.
-            start = start.max(cursor);
-            while anchors
-                .peek()
-                .is_some_and(|&(i, time)| i <= position || time <= start)
-            {
-                anchors.next();
+        let end = if let Some(end) = known_end.filter(|end| *end > start) {
+            previous_estimate = None;
+            end
+        } else {
+            // Equal rounded starts can share the gap to the next distinct
+            // timestamp. Keep real overlapping speech at its supplied start.
+            let group = start;
+            if let Some((prior, until)) = previous_estimate {
+                if group == prior {
+                    start = until;
+                }
             }
-            let span = anchors.peek().map_or(5000, |&(i, next)| {
-                ((next - start) / (i - position) as u64).clamp(1, 5000)
+            let first = anchors.partition_point(|&(i, _)| i <= position);
+            let next = anchors[first..].iter().find(|&&(_, time)| time > start);
+            let span = next.map_or(5000, |&(i, time)| {
+                ((time - start) / (i - position) as u64).clamp(1, 5000)
             });
-            start.saturating_add(span)
-        });
+            let until = start.saturating_add(span);
+            previous_estimate = Some((group, until));
+            until
+        };
         let duration = end - start;
         // At most one cue per word and at least one millisecond per cue.
         let count = (words.len() as u64)
@@ -195,6 +202,18 @@ mod tests {
             assert!(out.contains("00:00:06,000 --> 00:00:06,500"));
             assert!(out.contains("00:00:06,500 --> 00:00:07,000"));
             assert!(out.contains("00:00:07,000 --> 00:00:10,000"));
+        }
+    }
+
+    #[test]
+    fn an_interjection_keeps_its_start_during_a_long_answer() {
+        for end in [Some("00:04"), Some("bad"), None] {
+            let out = render(&[
+                turn(Some("00:00"), Some("00:10"), "Long answer"),
+                turn(Some("00:04"), end, "Right"),
+                turn(Some("00:10"), Some("00:15"), "Next"),
+            ]);
+            assert!(out.contains("00:00:04,000 --> 00:00:09,000\nGuest: Right"));
         }
     }
 }
