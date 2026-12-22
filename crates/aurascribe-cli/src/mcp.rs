@@ -214,10 +214,12 @@ async fn dispatch_tool(name: &str, args: &Value, cli_key: Option<&str>) -> Resul
             let query = args["query"].as_str().ok_or_else(|| anyhow::anyhow!("missing query"))?;
             let speaker = args["speaker"].as_str();
             let top_k = args["top_k"].as_u64().unwrap_or(8) as usize;
-            let idx = TranscriptIndex::open(Path::new(db))?;
-            let qvec = if !key.trim().is_empty() {
+            let idx = TranscriptIndex::open_read_only(Path::new(db))?;
+            let qvec = if key.trim().is_empty() {
+                None
+            } else if let Some(dim) = idx.embedding_dim()? {
                 let client = GeminiClient::new(key)?;
-                client.embed_texts(&[query.to_string()], 768).await.ok().and_then(|v| v.into_iter().next())
+                client.embed_texts(&[query.to_string()], dim).await.ok().and_then(|v| v.into_iter().next())
             } else {
                 None
             };
@@ -244,7 +246,7 @@ async fn dispatch_tool(name: &str, args: &Value, cli_key: Option<&str>) -> Resul
             let doc_id = args["document_id"].as_i64().ok_or_else(|| anyhow::anyhow!("missing document_id"))?;
             let start = args["start_chunk"].as_i64().unwrap_or(0);
             let limit = args["limit"].as_i64().unwrap_or(20);
-            let idx = TranscriptIndex::open(Path::new(db))?;
+            let idx = TranscriptIndex::open_read_only(Path::new(db))?;
             let hits = idx.get_section(doc_id, start, limit)?;
             Ok(serde_json::to_string_pretty(&hits)?)
         }

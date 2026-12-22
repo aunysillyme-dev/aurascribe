@@ -179,10 +179,13 @@ async fn main() -> Result<()> {
             println!("{ans}");
         }
         Commands::Search { index, query, speaker, top_k, response_format } => {
-            let idx = TranscriptIndex::open(&index)?;
-            let qvec = if let Some(key) = cli.api_key.filter(|k| !k.trim().is_empty()) {
+            let idx = TranscriptIndex::open_read_only(&index)?;
+            let key = cli.api_key.unwrap_or_default();
+            let qvec = if key.trim().is_empty() {
+                None
+            } else if let Some(dim) = idx.embedding_dim()? {
                 let client = GeminiClient::new(key)?;
-                client.embed_texts(&[query.clone()], 768).await.ok().and_then(|v| v.into_iter().next())
+                client.embed_texts(&[query.to_string()], dim).await.ok().and_then(|v| v.into_iter().next())
             } else {
                 None
             };
