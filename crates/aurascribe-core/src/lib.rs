@@ -3,3 +3,4 @@ pub mod gemini;
 pub mod index;
 pub mod media;
 pub mod pipeline;
+mod subrip;
