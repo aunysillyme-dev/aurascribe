@@ -7,7 +7,8 @@ use tempfile::TempDir;
 
 use crate::format::{
     default_audio_filename, default_transcript_filename, format_hms, merge_consecutive_turns,
-    parse_raw_turns, render_named_transcript, NamedTranscriptMeta, OutputFormat, PartSection, Turn,
+    parse_raw_turns, parse_timestamp_secs, render_named_transcript, shift_turn_timestamps,
+    NamedTranscriptMeta, OutputFormat, PartSection, Turn,
 };
 use crate::gemini::{GeminiClient, TranscribeOptions};
 use crate::index::TranscriptIndex;
@@ -88,7 +89,7 @@ pub async fn run_transcription_pipeline(
         language_codes: Vec::new(),
     };
 
-    let concurrency = cfg.concurrency.max(1).min(6);
+    let concurrency = cfg.concurrency.clamp(1, 6);
     let indexed_chunks: Vec<(usize, PathBuf, String)> = chunks
         .into_iter()
         .enumerate()
@@ -122,7 +123,8 @@ pub async fn run_transcription_pipeline(
     let mut unconfirmed = 0usize;
 
     for (idx, raw_text) in results {
-        let turns = parse_raw_turns(&raw_text);
+        let parsed = parse_raw_turns(&raw_text);
+        let turns = shift_turn_timestamps(&parsed, (idx as u64) * CHUNK_SECS);
         raw_turns_count += turns.len();
         let detected: Vec<String> = turns
             .iter()
@@ -157,11 +159,9 @@ pub async fn run_transcription_pipeline(
         }
 
         let chunk_merged = merge_consecutive_turns(&turns, &spk_map);
-        let start_sec = (idx as u64) * 14 * 60;
-        let end_sec = ((idx as u64) + 1) * 14 * 60;
         parts.push(PartSection {
             part_number: idx + 1,
-            time_range: format!("{} - {}", format_hms(start_sec), format_hms(end_sec)),
+            time_range: part_time_range(idx, total_chunks, &chunk_merged),
             speaker_map: ordered_map,
             turns: chunk_merged.clone(),
         });
@@ -216,4 +216,50 @@ pub async fn run_transcription_pipeline(
         indexed_doc_id,
         audio_path,
     })
+}
+
+const CHUNK_SECS: u64 = 840;
+
+fn part_time_range(idx: usize, total_chunks: usize, turns: &[Turn]) -> String {
+    let start_sec = (idx as u64) * CHUNK_SECS;
+    let end_sec = if idx + 1 == total_chunks {
+        turns
+            .last()
+            .and_then(|t| t.end.as_deref())
+            .and_then(parse_timestamp_secs)
+            .filter(|&end| end > start_sec)
+            .unwrap_or_else(|| (idx as u64 + 1) * CHUNK_SECS)
+    } else {
+        (idx as u64 + 1) * CHUNK_SECS
+    };
+    format!("{} - {}", format_hms(start_sec), format_hms(end_sec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_part_header_ends_at_last_turn_end() {
+        let turns = vec![Turn {
+            speaker: "Auny".to_string(),
+            text: "Bye.".to_string(),
+            start: Some("14:00".to_string()),
+            end: Some("27:33".to_string()),
+        }];
+        assert_eq!(part_time_range(1, 2, &turns), "00:14:00 - 00:27:33");
+        // Non-last parts keep the fixed 14-minute boundary.
+        assert_eq!(part_time_range(0, 2, &turns), "00:00:00 - 00:14:00");
+        // An empty last part falls back to the fixed boundary.
+        assert_eq!(part_time_range(1, 2, &[]), "00:14:00 - 00:28:00");
+    }
+
+    #[test]
+    fn second_chunk_turns_start_at_14_minutes() {
+        let raw = "[00:00 - 00:10] Speaker 1: Hello from part two.";
+        let turns = parse_raw_turns(raw);
+        let shifted = crate::format::shift_turn_timestamps(&turns, 840);
+        assert_eq!(shifted[0].start.as_deref(), Some("14:00"));
+        assert_eq!(shifted[0].end.as_deref(), Some("14:10"));
+    }
 }
