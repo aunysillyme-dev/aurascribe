@@ -56,7 +56,11 @@ jobs:
           fi
 
           CUR_VER=$(node -p "require('./package.json').version")
-          if npm view "aurascribe@${CUR_VER}" version >/dev/null 2>&1; then
+          # Bump when this version is already taken: its tag exists on another
+          # commit, or npm already has it. A release is never rebuilt over an
+          # existing tag, so published binaries always match their tag.
+          TAG_SHA=$(git rev-parse -q --verify "refs/tags/v${CUR_VER}^{commit}" || true)
+          if { [[ -n "$TAG_SHA" && "$TAG_SHA" != "$(git rev-parse HEAD)" ]]; } || npm view "aurascribe@${CUR_VER}" version >/dev/null 2>&1; then
             NEXT_VER=$(node -e "const [a,b,c] = process.argv[1].split('.').map(Number); console.log(\`\${a}.\${b}.\${c+1}\`);" "$CUR_VER")
             node -e "
               const fs = require('fs');
