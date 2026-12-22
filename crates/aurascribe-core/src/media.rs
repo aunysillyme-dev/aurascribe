@@ -299,46 +299,116 @@ pub fn prepare_chunks(input: &Path, work_dir: &Path) -> Result<Vec<(PathBuf, Str
 
 
 pub fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
+    let canonical_source = source_path
+        .canonicalize()
+        .unwrap_or_else(|_| source_path.to_path_buf());
+    let canonical_dest = if dest_path.exists() {
+        dest_path
+            .canonicalize()
+            .unwrap_or_else(|_| dest_path.to_path_buf())
+    } else {
+        let file_name = dest_path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from("aurascribe-audio.mp3"));
+        let parent = dest_path.parent().filter(|p| !p.as_os_str().is_empty());
+        match parent {
+            Some(p) => p
+                .canonicalize()
+                .unwrap_or_else(|_| p.to_path_buf())
+                .join(file_name),
+            None => file_name.into(),
+        }
+    };
+    if canonical_source == canonical_dest {
+        return Err(anyhow!(
+            "--save-audio path is the input file; choose a different path ({})",
+            dest_path.display()
+        ));
+    }
+
     if let Some(parent) = dest_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
+
+    // Write to a temporary file in the destination directory, then rename into
+    // place so a failed encode or copy never leaves a truncated destination.
+    let temp_path = dest_path.with_extension("part");
     let is_mp3 = source_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("mp3"))
         .unwrap_or(false);
     if is_mp3 {
-        std::fs::copy(source_path, dest_path)
+        std::fs::copy(source_path, &temp_path)
             .with_context(|| format!("Failed to copy MP3 audio to {}", dest_path.display()))?;
-        return Ok(());
+    } else {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "warning",
+                "-y",
+                "-i",
+            ])
+            .arg(source_path)
+            .args([
+                "-map",
+                "0:a:0",
+                "-map_metadata",
+                "-1",
+                "-vn",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "128k",
+            ])
+            .arg(&temp_path)
+            .status()
+            .context("ffmpeg is required to export --save-audio as MP3")?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(anyhow!("ffmpeg failed to export MP3 audio to {}", dest_path.display()));
+        }
     }
-    let status = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "warning",
-            "-y",
-            "-i",
-        ])
-        .arg(source_path)
-        .args([
-            "-map",
-            "0:a:0",
-            "-map_metadata",
-            "-1",
-            "-vn",
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            "128k",
-        ])
-        .arg(dest_path)
-        .status()
-        .context("ffmpeg is required to export --save-audio as MP3")?;
-    if !status.success() {
-        return Err(anyhow!("ffmpeg failed to export MP3 audio to {}", dest_path.display()));
-    }
+    std::fs::rename(&temp_path, dest_path)
+        .with_context(|| format!("Failed to move MP3 audio to {}", dest_path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_to_overwrite_input_file_with_save_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("orig.mp3");
+        let original = b"fake mp3 bytes that must survive".to_vec();
+        std::fs::write(&src, &original).unwrap();
+
+        // Same path directly.
+        let err = export_audio_mp3(&src, &src);
+        assert!(err.is_err(), "expected refusal when dest is the input file");
+        assert!(err.unwrap_err().to_string().contains("--save-audio"));
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+
+        // Same file reached through a non-canonical path.
+        let alias = dir.path().join("./orig.mp3");
+        let err = export_audio_mp3(&src, &alias);
+        assert!(err.is_err(), "expected refusal for aliased input path");
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+    }
+
+    #[test]
+    fn save_audio_still_copies_to_a_different_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("orig.mp3");
+        std::fs::write(&src, b"audio").unwrap();
+        let dest = dir.path().join("copy.mp3");
+        export_audio_mp3(&src, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"audio");
+    }
 }
