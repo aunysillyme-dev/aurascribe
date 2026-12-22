@@ -47,26 +47,35 @@ fn stamp(ms: u64) -> String {
 pub(crate) fn render(turns: &[Turn]) -> String {
     let mut out = String::new();
     let mut cursor = 0u64;
-    let mut number = 0;
+    let mut cues = Vec::new();
+    let mut anchors = turns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, turn)| Some((i, milliseconds(turn.start.as_deref()?)?)))
+        .peekable();
     for (position, turn) in turns.iter().enumerate() {
         let words: Vec<_> = turn.text.split_whitespace().collect();
         if words.is_empty() {
             continue;
         }
         let known_end = turn.end.as_deref().and_then(milliseconds);
-        let start = turn
-            .start
-            .as_deref()
-            .and_then(milliseconds)
+        let known_start = turn.start.as_deref().and_then(milliseconds);
+        let mut start = known_start
             .unwrap_or_else(|| cursor.max(known_end.unwrap_or_default().saturating_sub(5000)));
         let end = known_end.filter(|end| *end > start).unwrap_or_else(|| {
-            let fallback = start.saturating_add(5000);
-            turns
-                .get(position + 1)
-                .and_then(|next| next.start.as_deref())
-                .and_then(milliseconds)
-                .filter(|next| *next > start)
-                .map_or(fallback, |next| next.min(fallback))
+            // Several short turns may have the same rounded time. Divide the
+            // available gap among them, also allowing for untimed turns.
+            start = start.max(cursor);
+            while anchors
+                .peek()
+                .is_some_and(|&(i, time)| i <= position || time <= start)
+            {
+                anchors.next();
+            }
+            let span = anchors.peek().map_or(5000, |&(i, next)| {
+                ((next - start) / (i - position) as u64).clamp(1, 5000)
+            });
+            start.saturating_add(span)
         });
         let duration = end - start;
         // At most one cue per word and at least one millisecond per cue.
@@ -85,16 +94,20 @@ pub(crate) fn render(turns: &[Turn]) -> String {
                 |n: u64| start + (u128::from(duration) * u128::from(n) / u128::from(count)) as u64;
             let index = |n: u64| (words.len() as u128 * u128::from(n) / u128::from(count)) as usize;
             let text = words[index(i)..index(i + 1)].join(" ");
-            number += 1;
-            writeln!(
-                out,
-                "{number}\n{} --> {}\n{speaker}: {text}\n",
-                stamp(boundary(i)),
-                stamp(boundary(i + 1))
-            )
-            .unwrap();
+            cues.push((boundary(i), boundary(i + 1), format!("{speaker}: {text}")));
         }
         cursor = cursor.max(end);
+    }
+    cues.sort_by_key(|cue| cue.0);
+    for (i, (start, end, text)) in cues.into_iter().enumerate() {
+        writeln!(
+            out,
+            "{}\n{} --> {}\n{text}\n",
+            i + 1,
+            stamp(start),
+            stamp(end)
+        )
+        .unwrap();
     }
     out
 }
@@ -167,7 +180,21 @@ mod tests {
             turn(Some("00:02"), Some("00:03"), "Right"),
             turn(None, None, "After"),
         ]);
-        assert!(out.contains("2\n00:00:02,500 --> 00:00:05,000"));
+        assert!(out.contains("3\n00:00:02,500 --> 00:00:05,000"));
         assert!(out.contains("4\n00:00:05,000 --> 00:00:10,000"));
+    }
+
+    #[test]
+    fn adjacent_short_replies_share_the_available_second() {
+        for middle in [Some("00:06"), Some("bad"), None] {
+            let out = render(&[
+                turn(Some("00:06"), Some("00:06"), "Yes"),
+                turn(middle, None, "Right"),
+                turn(Some("00:07"), Some("00:10"), "Next"),
+            ]);
+            assert!(out.contains("00:00:06,000 --> 00:00:06,500"));
+            assert!(out.contains("00:00:06,500 --> 00:00:07,000"));
+            assert!(out.contains("00:00:07,000 --> 00:00:10,000"));
+        }
     }
 }
