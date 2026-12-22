@@ -128,7 +128,9 @@ jobs:
 
   build-macos:
     needs: prepare
-    runs-on: macos-latest
+    # Intel runner on purpose: jobs on the arm64 pool were repeatedly cancelled
+    # after 15 minutes without a runner. It cross-compiles the arm64 target.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with:
