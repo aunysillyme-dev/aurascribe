@@ -40,7 +40,7 @@ impl GeminiClient {
         }
         let http = Client::builder()
             .timeout(Duration::from_secs(180))
-            .user_agent("aurascribe/0.1.0")
+            .user_agent("aurascribe/0.1.2")
             .build()?;
         Ok(Self {
             http,
@@ -65,16 +65,16 @@ impl GeminiClient {
                 opts.fallback_model.as_deref().unwrap_or(opts.model.as_str())
             };
 
-            let mut mode_obj = json!({
+            let mode_obj = json!({
                 "type": opts.mode,
                 "diarization_mode": "speaker",
                 "timestamp_granularities": ["word"],
             });
+            let mut tcfg = json!({ "mode": mode_obj });
             if !opts.custom_vocabulary.is_empty() {
                 let vocab: Vec<&str> = opts.custom_vocabulary.iter().take(1000).map(|s| s.as_str()).collect();
-                mode_obj["custom_vocabulary"] = json!(vocab);
+                tcfg["custom_vocabulary"] = json!(vocab);
             }
-            let mut tcfg = json!({ "mode": mode_obj });
             if !opts.language_codes.is_empty() {
                 tcfg["language_codes"] = json!(opts.language_codes);
             }
@@ -197,30 +197,58 @@ impl GeminiClient {
                 ]
             }]
         });
-        let r = self
-            .http
-            .post(format!("{}/models/{model}:generateContent", self.base_url))
-            .header("x-goog-api-key", &self.api_key)
-            .json(&body)
-            .send()
-            .await?;
-        let status = r.status();
-        let text = r.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(anyhow!("Gemini analyze_audio HTTP {}: {}", status.as_u16(), text));
+        let mut candidates = vec![model];
+        for fb in ["gemini-3.5-flash", "gemini-2.5-flash"] {
+            if fb != model {
+                candidates.push(fb);
+            }
         }
-        let v: Value = serde_json::from_str(&text)?;
-        let out = v["candidates"][0]["content"]["parts"]
-            .as_array()
-            .map(|parts| {
-                parts
-                    .iter()
-                    .filter_map(|p| p["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        Ok(out)
+        let mut last_err = String::new();
+        for m in candidates {
+            for attempt in 0..2u32 {
+                let resp = self
+                    .http
+                    .post(format!("{}/models/{m}:generateContent", self.base_url))
+                    .header("x-goog-api-key", &self.api_key)
+                    .json(&body)
+                    .send()
+                    .await;
+                match resp {
+                    Ok(r) => {
+                        let status = r.status();
+                        let text = r.text().await.unwrap_or_default();
+                        if status.is_success() {
+                            let v: Value = serde_json::from_str(&text)?;
+                            let out = v["candidates"][0]["content"]["parts"]
+                                .as_array()
+                                .map(|parts| {
+                                    parts
+                                        .iter()
+                                        .filter_map(|p| p["text"].as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                                .unwrap_or_default();
+                            return Ok(out);
+                        }
+                        last_err = format!("HTTP {} ({m}): {}", status.as_u16(), &text[..text.len().min(300)]);
+                        if matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504) {
+                            if attempt == 0 {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                        return Err(anyhow!("Gemini analyze_audio {last_err}"));
+                    }
+                    Err(e) => {
+                        last_err = format!("{m}: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+        Err(anyhow!("Gemini analyze_audio failed across fallback models: {last_err}"))
     }
 
     pub async fn embed_texts(&self, texts: &[String], dim: usize) -> Result<Vec<Vec<f32>>> {
@@ -287,7 +315,81 @@ impl GeminiClient {
     }
 }
 
+fn format_speaker_tag(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("spk:") {
+        if let Ok(n) = rest.parse::<usize>() {
+            return format!("Speaker {}", n + 1);
+        }
+    }
+    if raw.trim().is_empty() {
+        "Speaker 1".to_string()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn format_offset_mmss(offset: &str) -> String {
+    let secs = offset.trim_end_matches('s').parse::<f64>().unwrap_or(0.0).max(0.0) as u64;
+    let m = secs / 60;
+    let s = secs % 60;
+    format!("{m:02}:{s:02}")
+}
+
 fn extract_interaction_text(v: &Value) -> Option<String> {
+    if let Some(steps) = v["steps"].as_array() {
+        let mut lines: Vec<String> = Vec::new();
+        let mut plain_parts: Vec<String> = Vec::new();
+
+        for step in steps {
+            if let Some(contents) = step["content"].as_array() {
+                for item in contents {
+                    if let Some(anns) = item["annotations"].as_array() {
+                        let mut cur_spk: Option<String> = None;
+                        let mut cur_ts = String::new();
+                        let mut cur_words: Vec<String> = Vec::new();
+
+                        for ann in anns {
+                            let Some(word) = ann["text"].as_str() else { continue };
+                            let word = word.trim();
+                            if word.is_empty() {
+                                continue;
+                            }
+                            let spk = format_speaker_tag(ann["speaker"].as_str().unwrap_or(""));
+                            let ts = format_offset_mmss(ann["start_offset"].as_str().unwrap_or("0s"));
+                            if cur_spk.as_deref() != Some(spk.as_str()) {
+                                if let Some(prev) = cur_spk.take() {
+                                    if !cur_words.is_empty() {
+                                        lines.push(format!("[{cur_ts}] {prev}: {}", cur_words.join(" ")));
+                                    }
+                                }
+                                cur_spk = Some(spk);
+                                cur_ts = ts;
+                                cur_words.clear();
+                            }
+                            cur_words.push(word.to_string());
+                        }
+                        if let Some(prev) = cur_spk {
+                            if !cur_words.is_empty() {
+                                lines.push(format!("[{cur_ts}] {prev}: {}", cur_words.join(" ")));
+                            }
+                        }
+                    }
+                    if let Some(t) = item["text"].as_str() {
+                        if !t.trim().is_empty() {
+                            plain_parts.push(t.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        if !lines.is_empty() {
+            return Some(lines.join("\n"));
+        }
+        if !plain_parts.is_empty() {
+            return Some(plain_parts.join("\n"));
+        }
+    }
     if let Some(s) = v["output_text"].as_str() {
         if !s.trim().is_empty() {
             return Some(s.to_string());

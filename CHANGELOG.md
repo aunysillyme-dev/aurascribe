@@ -2,6 +2,13 @@
 
 All notable changes to AuraScribe are documented in this file.
 
+## [0.1.2] - 2026-12-22
+
+### Fixed
+- Placed `custom_vocabulary` at `generation_config.transcription_config.custom_vocabulary` for Gemini Transcribe 1 Interactions API compatibility.
+- Parsed `steps[].content[].annotations[]` word-level speaker diarization (`spk:N` and offsets) and `steps[].content[].text` from Gemini Interactions responses.
+- Added automatic retry and fallback (`gemini-3.5-flash`, `gemini-2.5-flash`) for `aurascribe analyze` when `gemini-4-hydrogen` returns transient HTTP 503/429 responses.
+
 ## [0.1.1] - 2026-12-22
 
 ### Added
