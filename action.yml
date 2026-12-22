@@ -1,5 +1,5 @@
 name: "AuraScribe Transcribe"
-description: "Fast audio and video transcription powered by Gemini Transcribe 1 with speaker diarization, grouped Markdown, and SQLite hybrid search."
+description: "Fast audio and video transcription with Gemini Transcribe 1: speaker diarization, grouped Markdown, SQLite hybrid search."
 author: "Auny (@AunySillyMe)"
 branding:
   icon: "mic"
