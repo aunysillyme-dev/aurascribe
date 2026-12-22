@@ -1,0 +1,69 @@
+name: "AuraScribe Transcribe"
+description: "Fast audio and video transcription powered by Gemini Transcribe 1 with speaker diarization, grouped Markdown, and SQLite hybrid search."
+author: "Auny (@AunySillyMe)"
+branding:
+  icon: "mic"
+  color: "green"
+inputs:
+  input:
+    description: "Local audio/video path, podcast MP3 URL, YouTube/Loom/Vimeo URL, or X Space URL"
+    required: true
+  gemini-api-key:
+    description: "Gemini API key (BYOK)"
+    required: true
+  out:
+    description: "Output transcript file path"
+    required: false
+    default: "transcript.md"
+  speakers:
+    description: "Optional comma-separated speaker names for attribution and custom vocabulary"
+    required: false
+    default: ""
+  mode:
+    description: "Transcription mode: verbatim or smart"
+    required: false
+    default: "verbatim"
+  format:
+    description: "Output format: md, txt, json, or srt"
+    required: false
+    default: "md"
+  index:
+    description: "Optional SQLite hybrid search index path (e.g. transcripts.db)"
+    required: false
+    default: ""
+  vocab:
+    description: "Optional path to a custom vocabulary file (up to 1,000 terms)"
+    required: false
+    default: ""
+outputs:
+  transcript-path:
+    description: "Path to the generated transcript file"
+    value: ${{ inputs.out }}
+  index-path:
+    description: "Path to the SQLite hybrid search index (if --index was set)"
+    value: ${{ inputs.index }}
+runs:
+  using: "composite"
+  steps:
+    - name: Install AuraScribe binary
+      shell: bash
+      run: |
+        curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+    - name: Run AuraScribe transcription
+      shell: bash
+      env:
+        GEMINI_API_KEY: ${{ inputs.gemini-api-key }}
+        AS_INPUT: ${{ inputs.input }}
+        AS_OUT: ${{ inputs.out }}
+        AS_SPEAKERS: ${{ inputs.speakers }}
+        AS_MODE: ${{ inputs.mode }}
+        AS_FORMAT: ${{ inputs.format }}
+        AS_INDEX: ${{ inputs.index }}
+        AS_VOCAB: ${{ inputs.vocab }}
+      run: |
+        ARGS=(transcribe "$AS_INPUT" --mode "$AS_MODE" --format "$AS_FORMAT" --out "$AS_OUT")
+        [ -n "$AS_SPEAKERS" ] && ARGS+=(--speakers "$AS_SPEAKERS")
+        [ -n "$AS_INDEX" ] && ARGS+=(--index "$AS_INDEX")
+        [ -n "$AS_VOCAB" ] && ARGS+=(--vocab "$AS_VOCAB")
+        aurascribe "${ARGS[@]}"

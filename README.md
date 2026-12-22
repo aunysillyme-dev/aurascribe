@@ -9,6 +9,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-0E1712?style=flat-square&labelColor=0E1712&color=0E1712&logo=opensourceinitiative&logoColor=3DF07A)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-single%20binary-0E1712?style=flat-square&labelColor=0E1712&color=0E1712&logo=rust&logoColor=3DF07A)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20server-0E1712?style=flat-square&labelColor=0E1712&color=0E1712&logo=modelcontextprotocol&logoColor=3DF07A)](docs/mcp.md)
+[![Release](https://img.shields.io/github/v/release/aunysillyme-dev/aurascribe?style=flat-square&label=release&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://github.com/aunysillyme-dev/aurascribe/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/aunysillyme-dev/aurascribe/total?style=flat-square&label=downloads&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://github.com/aunysillyme-dev/aurascribe/releases)
+[![Open in Codespaces](https://img.shields.io/badge/codespaces-try%20now-0E1712?style=flat-square&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://codespaces.new/aunysillyme-dev/aurascribe?quickstart=1)
 
 **A fast Rust audio and video transcription CLI, MCP server, and agent plugin powered by Gemini Transcribe 1 for speaker-diarized Markdown, custom vocabularies, and compact SQLite hybrid search.**
 
@@ -85,6 +88,19 @@ AuraScribe runs with your own `GEMINI_API_KEY` and writes no telemetry. Full ins
 | **Compact Hybrid Search (`search`)** | Stores speaker-labeled turns in a portable SQLite database with FTS5 + 768-dim `gemini-embedding-001` cosine search |
 | **Embedded MCP Server (`mcp`)** | Exposes 4 structured tools over stdio for Claude Code, OpenAI Codex, Hermes, and Google Antigravity |
 
+> [!TIP]
+> Want to try AuraScribe without installing anything locally? Click **Open in Codespaces** above to launch a pre-configured sandbox with `aurascribe`, `ffmpeg`, and `yt-dlp` ready in 15 seconds.
+
+```mermaid
+flowchart LR
+    In["Audio / Video / URL / X Space"] --> Chunk["Auto 14m Mono Chunker"]
+    Chunk --> ASR["Parallel Gemini Transcribe 1 + 1,000-term Vocab"]
+    ASR --> Attr["Speaker Attribution + Turn Grouping"]
+    Attr --> MD["Clean Markdown / SRT / JSON"]
+    Attr --> DB["SQLite FTS5 + 768d Embeddings"]
+    DB --> MCP["Embedded stdio MCP Server"]
+```
+
 
 <p align="center"><img src="docs/readme/divider.svg" alt="" width="960" height="3"></p>
 
@@ -123,6 +139,37 @@ AuraScribe runs with your own `GEMINI_API_KEY` and writes no telemetry. Full ins
 
 
 AuraScribe ships thin plugin packages for four AI agent ecosystems, all powered by the same `aurascribe` binary:
+
+<details>
+<summary><strong>1-click copy: Claude Code / OpenAI Codex / Antigravity MCP config</strong></summary>
+
+```json
+{
+  "mcpServers": {
+    "aurascribe": {
+      "command": "aurascribe",
+      "args": ["mcp"],
+      "env": { "GEMINI_API_KEY": "${GEMINI_API_KEY}" }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>1-click copy: GitHub Actions workflow (auto-transcribe in CI)</strong></summary>
+
+```yaml
+- uses: aunysillyme-dev/aurascribe@v0.1.3
+  with:
+    input: "https://x.com/i/spaces/SPACE_ID"
+    speakers: "Host Name,Guest Name"
+    out: "transcript.md"
+    gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
+```
+
+</details>
 
 | Ecosystem | Plugin path | What it registers |
 | --- | --- | --- |
