@@ -1,0 +1,24 @@
+name: Feature request
+description: Propose a new feature, input source, output format, or plugin target
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: What workflow or transcription task is this for?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Command, flag, MCP tool, or format behavior you want.
+    validations:
+      required: true
+  - type: textarea
+    id: success
+    attributes:
+      label: Observable success check
+      description: A concrete command or test that proves the feature works.
+    validations:
+      required: true
