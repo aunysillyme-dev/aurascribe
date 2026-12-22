@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.1)"
+        description: "Release tag (e.g. v0.1.4)"
         required: true
 
 permissions:
@@ -43,3 +43,31 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: aurascribe-${{ matrix.target }}.tar.gz
+
+  npm-publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Verify npm version and tag match
+        run: |
+          node -e "
+            const [maj, min, pat] = require(\"child_process\").execSync(\"npm -v\").toString().trim().split(\".\").map(Number);
+            if (maj < 11 || (maj === 11 && min < 5) || (maj === 11 && min === 5 && pat < 1)) {
+              throw new Error(\"npm >= 11.5.1 required for OIDC trusted publishing\");
+            }
+            const tag = (process.env.TAG || \"\").replace(/^v/, \"\");
+            const ver = require(\"./package.json\").version;
+            if (tag && tag !== ver) throw new Error(\`Tag \${tag} does not match package.json \${ver}\`);
+          "
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+      - name: Publish to npm with OIDC provenance
+        run: npm publish --provenance --access public

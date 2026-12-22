@@ -1,0 +1,74 @@
+{
+  "name": "aurascribe",
+  "version": "0.1.3",
+  "description": "Fast audio and video transcription CLI and MCP server powered by Gemini Transcribe 1: speaker diarization, clean Markdown, hybrid search, and agent plugins.",
+  "license": "MIT",
+  "author": "Auny (@AunySillyMe)",
+  "homepage": "https://github.com/aunysillyme-dev/aurascribe#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aunysillyme-dev/aurascribe.git"
+  },
+  "bugs": {
+    "url": "https://github.com/aunysillyme-dev/aurascribe/issues"
+  },
+  "funding": "https://github.com/sponsors/aunysillyme",
+  "bin": {
+    "aurascribe": "bin/aurascribe.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "bin/aurascribe.js",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "llms.txt",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "docs/",
+    "plugins/"
+  ],
+  "keywords": [
+    "antigravity-plugin",
+    "audio-transcription",
+    "byok",
+    "claude-code-plugin",
+    "ffmpeg",
+    "gemini-api",
+    "gemini-embeddings",
+    "gemini-transcribe-1",
+    "hermes-agent",
+    "mcp-server",
+    "openai-codex",
+    "podcast-transcription",
+    "rust-cli",
+    "semantic-search",
+    "speaker-diarization",
+    "speech-to-text",
+    "sqlite-fts5",
+    "video-transcription",
+    "x-spaces",
+    "youtube-transcription",
+    "audio-to-text",
+    "video-to-text",
+    "transcribe",
+    "transcription-cli",
+    "gemini",
+    "google-gemini",
+    "diarization",
+    "speaker-labels",
+    "transcript-search",
+    "sqlite",
+    "embeddings",
+    "ai-agent-plugin",
+    "claude-plugin",
+    "mcp",
+    "model-context-protocol",
+    "meeting-transcription",
+    "voice-memo-transcription",
+    "srt-subtitles"
+  ]
+}

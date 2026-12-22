@@ -16,6 +16,12 @@
 **What you get:** One fast Rust command that automatically chunks long recordings into 14-minute segments, biases recognition with up to 1,000 custom vocabulary terms, labels real speaker names, merges consecutive turns into clean Markdown, and indexes everything into a portable SQLite hybrid search database.
 
 ```bash
+npx aurascribe transcribe interview.mp4 --speakers "Host Name,Guest Name" --out transcript.md
+```
+
+Or install the standalone binary directly:
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash
 ```
 
