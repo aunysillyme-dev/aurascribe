@@ -40,7 +40,7 @@ impl GeminiClient {
         }
         let http = Client::builder()
             .timeout(Duration::from_secs(180))
-            .user_agent("aurascribe/0.1.2")
+            .user_agent("aurascribe/0.1.3")
             .build()?;
         Ok(Self {
             http,
@@ -137,6 +137,11 @@ impl GeminiClient {
     ) -> Result<HashMap<String, String>> {
         if detected_speakers.is_empty() || candidate_names.is_empty() {
             return Ok(HashMap::new());
+        }
+        if detected_speakers.len() == 1 && candidate_names.len() == 1 {
+            let mut m = HashMap::new();
+            m.insert(detected_speakers[0].clone(), candidate_names[0].clone());
+            return Ok(m);
         }
         let prompt = format!(
             "Map speaker labels in this transcript segment to real names from the candidate list.\n\
@@ -345,7 +350,8 @@ fn extract_interaction_text(v: &Value) -> Option<String> {
                 for item in contents {
                     if let Some(anns) = item["annotations"].as_array() {
                         let mut cur_spk: Option<String> = None;
-                        let mut cur_ts = String::new();
+                        let mut cur_start = String::new();
+                        let mut cur_end = String::new();
                         let mut cur_words: Vec<String> = Vec::new();
 
                         for ann in anns {
@@ -355,22 +361,26 @@ fn extract_interaction_text(v: &Value) -> Option<String> {
                                 continue;
                             }
                             let spk = format_speaker_tag(ann["speaker"].as_str().unwrap_or(""));
-                            let ts = format_offset_mmss(ann["start_offset"].as_str().unwrap_or("0s"));
+                            let start_ts = format_offset_mmss(ann["start_offset"].as_str().unwrap_or("0s"));
+                            let end_ts = format_offset_mmss(ann["end_offset"].as_str().unwrap_or(ann["start_offset"].as_str().unwrap_or("0s")));
                             if cur_spk.as_deref() != Some(spk.as_str()) {
                                 if let Some(prev) = cur_spk.take() {
                                     if !cur_words.is_empty() {
-                                        lines.push(format!("[{cur_ts}] {prev}: {}", cur_words.join(" ")));
+                                        lines.push(format!("[{cur_start} - {cur_end}] {prev}: {}", cur_words.join(" ")));
                                     }
                                 }
                                 cur_spk = Some(spk);
-                                cur_ts = ts;
+                                cur_start = start_ts;
+                                cur_end = end_ts.clone();
                                 cur_words.clear();
+                            } else {
+                                cur_end = end_ts;
                             }
                             cur_words.push(word.to_string());
                         }
                         if let Some(prev) = cur_spk {
                             if !cur_words.is_empty() {
-                                lines.push(format!("[{cur_ts}] {prev}: {}", cur_words.join(" ")));
+                                lines.push(format!("[{cur_start} - {cur_end}] {prev}: {}", cur_words.join(" ")));
                             }
                         }
                     }

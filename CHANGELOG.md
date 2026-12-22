@@ -2,6 +2,12 @@
 
 All notable changes to AuraScribe are documented in this file.
 
+## [0.1.3] - 2026-12-22
+
+### Fixed
+- Emitted `[MM:SS - MM:SS]` start and end offsets from Gemini Interactions word annotations so Markdown, SRT, and speaker-turn merging parse cleanly without leaking raw timestamps.
+- Direct single-speaker mapping when one speaker is detected and one `--speakers` name is provided.
+
 ## [0.1.2] - 2026-12-22
 
 ### Fixed
