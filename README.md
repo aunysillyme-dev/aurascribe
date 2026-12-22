@@ -9,6 +9,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-0E1712?style=flat-square&labelColor=0E1712&color=0E1712&logo=opensourceinitiative&logoColor=3DF07A)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-single%20binary-0E1712?style=flat-square&labelColor=0E1712&color=0E1712&logo=rust&logoColor=3DF07A)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20server-0E1712?style=flat-square&labelColor=0E1712&color=0E1712&logo=modelcontextprotocol&logoColor=3DF07A)](docs/mcp.md)
+[![npm](https://img.shields.io/npm/v/aurascribe?style=flat-square&label=npm&labelColor=0E1712&color=0E1712&logo=npm&logoColor=3DF07A)](https://www.npmjs.com/package/aurascribe)
 [![Release](https://img.shields.io/github/v/release/aunysillyme-dev/aurascribe?style=flat-square&label=release&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://github.com/aunysillyme-dev/aurascribe/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/aunysillyme-dev/aurascribe/total?style=flat-square&label=downloads&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://github.com/aunysillyme-dev/aurascribe/releases)
 [![Open in Codespaces](https://img.shields.io/badge/codespaces-try%20now-0E1712?style=flat-square&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://codespaces.new/aunysillyme-dev/aurascribe?quickstart=1)
