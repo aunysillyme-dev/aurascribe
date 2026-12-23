@@ -14,7 +14,8 @@ AuraScribe is a Rust workspace (`crates/aurascribe-core` + `crates/aurascribe-cl
 ## Architecture rules
 - Keep `aurascribe-core` pure and reusable; CLI argument parsing and MCP JSON-RPC dispatch live in `crates/aurascribe-cli`.
 - Always pass `x-goog-api-key` in HTTP headers, never in URL query strings.
-- Never write API keys to disk, logs, or repo files.
+- Never put API keys in logs, repository files or build artifacts. The CLI, MCP server and any other server must never save keys to disk.
+- Only the browser app may store a user's Gemini key. Use `sessionStorage` by default and `localStorage` only when the user explicitly selects **Remember on this browser**. Clear both stores on removal. Send the key only to `https://generativelanguage.googleapis.com`.
 - Keep README front-page code blocks at or under 8 lines, use positive framing (state what AuraScribe is and gives), and avoid em dashes in prose and generated headers.
 - Keep all four marketplace manifests (`plugins/claude`, `plugins/antigravity`, `plugins/openai`, `plugins/hermes`) in sync when adding or changing MCP tools.
 
