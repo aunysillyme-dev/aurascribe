@@ -33,7 +33,6 @@ cat <<RUBY
 class Aurascribe < Formula
   desc "Transcribe and search audio and video with Gemini"
   homepage "$homepage"
-  version "$version"
   license "MIT"
 
   depends_on "ffmpeg"
@@ -41,22 +40,22 @@ class Aurascribe < Formula
 
   on_macos do
     on_arm do
-      url "$releases/v#{version}/aurascribe-aarch64-apple-darwin.tar.gz"
+      url "$releases/v$version/aurascribe-aarch64-apple-darwin.tar.gz"
       sha256 "$mac_arm"
     end
     on_intel do
-      url "$releases/v#{version}/aurascribe-x86_64-apple-darwin.tar.gz"
+      url "$releases/v$version/aurascribe-x86_64-apple-darwin.tar.gz"
       sha256 "$mac_intel"
     end
   end
 
   on_linux do
     on_arm do
-      url "$releases/v#{version}/aurascribe-aarch64-unknown-linux-gnu.tar.gz"
+      url "$releases/v$version/aurascribe-aarch64-unknown-linux-gnu.tar.gz"
       sha256 "$linux_arm"
     end
     on_intel do
-      url "$releases/v#{version}/aurascribe-x86_64-unknown-linux-gnu.tar.gz"
+      url "$releases/v$version/aurascribe-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "$linux_intel"
     end
   end
