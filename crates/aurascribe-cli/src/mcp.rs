@@ -5,6 +5,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use aurascribe_core::format::OutputFormat;
 use aurascribe_core::index::TranscriptIndex;
+use aurascribe_core::lyrics::{transcribe_lyrics, LyricsFormat, LyricsResult, DEFAULT_MODEL};
 use aurascribe_core::media::detect_mime;
 use aurascribe_core::pipeline::{run_transcription_pipeline_with_progress, PipelineConfig};
 use serde_json::{json, Value};
@@ -57,7 +58,7 @@ async fn serve(
                 };
                 let id = response["id"].to_string();
                 // A cancellation can reach us after completion but before the reply.
-                if !active.get(&id).is_some_and(|h| h.id() == task) {continue;}
+                if active.get(&id).is_none_or(|h| h.id() != task) {continue;}
                 active.remove(&id);
                 response
             }
@@ -113,10 +114,10 @@ fn handle_request(
     let result = match method {
         "ping" => json!({}),
         "initialize" => {
-            let version = match params["protocolVersion"].as_str() {
-                Some(v @ ("2024-11-05" | "2025-03-26")) => v,
-                _ => "2025-06-18",
-            };
+            let version = params["protocolVersion"]
+                .as_str()
+                .filter(|v| matches!(*v, "2024-11-05" | "2025-03-26"))
+                .unwrap_or("2025-06-18");
             json!({
                 "protocolVersion": version,
                 "capabilities": {"tools":{}},
@@ -226,6 +227,69 @@ fn strings(args: &Value, name: &str) -> Vec<String> {
     )
 }
 
+fn save_audio_path(args: &Value) -> Option<PathBuf> {
+    match args["save_audio"].as_bool() {
+        Some(true) => Some(PathBuf::new()),
+        _ => args["save_audio"].as_str().map(PathBuf::from),
+    }
+}
+
+fn output_for(
+    args: &Value,
+    audio: Option<&Path>,
+    index: Option<&Path>,
+) -> Result<(Output, Option<String>)> {
+    let requested = args["out"].as_str().filter(|s| !s.is_empty());
+    let input = args["input"].as_str().unwrap();
+    match Output::for_paths(requested.map(PathBuf::from), input, audio, index) {
+        Ok(dest) => Ok((dest, None)),
+        Err(err) if requested.is_none() => Ok((
+            Output::Inline,
+            Some(format!(
+                "Cannot use the default output folder: {err:#}. Returning text inline."
+            )),
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+fn rendered_response(mut summary: Value, rendered: String, detailed: bool, failed: bool) -> Value {
+    let mut content = Vec::new();
+    if detailed || summary["out"].is_null() {
+        content.push(text(rendered));
+    } else {
+        summary["preview"] = json!(rendered.chars().take(1200).collect::<String>());
+    }
+    content.push(text(summary.to_string()));
+    json!({"content":content, "isError":failed})
+}
+
+fn lyrics_response(
+    res: LyricsResult,
+    destination: Output,
+    warning: Option<String>,
+    detailed: bool,
+) -> Value {
+    let mut warnings: Vec<_> = warning.into_iter().collect();
+    let mut out = destination.path(&res.default_filename);
+    if let Some(path) = &out {
+        if let Err(err) = crate::write_lyrics(path, &res, destination.automatic()) {
+            warnings.push(format!(
+                "Cannot write {}: {err:#}. Returning lyrics inline.",
+                path.display()
+            ));
+            out = None;
+        }
+    }
+    let audio_path = res.audio_path.map(|p| std::path::absolute(&p).unwrap_or(p));
+    let summary = json!({
+        "title":res.title, "models":res.models, "lines":res.lines,
+        "bpm":res.bpm, "key":res.key, "mood":res.mood,
+        "out":out, "audio_path":audio_path, "warnings":warnings,
+    });
+    rendered_response(summary, res.rendered, detailed, false)
+}
+
 async fn dispatch_tool(
     name: &str,
     args: &Value,
@@ -250,22 +314,10 @@ async fn dispatch_tool(
                 index_db: args["index_db"].as_str().map(PathBuf::from),
                 embed_dim: args["embed_dim"].as_u64().unwrap_or(768) as usize,
                 model: "gemini-transcribe-1".to_string(),
-                save_audio: match args["save_audio"].as_bool() {
-                    Some(true) => Some(PathBuf::new()),
-                    _ => args["save_audio"].as_str().map(PathBuf::from),
-                },
+                save_audio: save_audio_path(args),
             };
-            let requested = args["out"].as_str().filter(|s| !s.is_empty());
-            let (destination, warning) = match Output::prepare(requested.map(PathBuf::from), &cfg) {
-                Ok(dest) => (dest, None),
-                Err(err) if requested.is_none() => (
-                    Output::Inline,
-                    Some(format!(
-                    "Cannot use the default output folder: {err:#}. Returning transcript inline."
-                )),
-                ),
-                Err(err) => return Err(err),
-            };
+            let (destination, warning) =
+                output_for(args, cfg.save_audio.as_deref(), cfg.index_db.as_deref())?;
             let mut res = run_transcription_pipeline_with_progress(&client, &cfg, report).await?;
             res.warnings.extend(warning);
             let mut out = destination.path(&res.default_filename);
@@ -282,20 +334,29 @@ async fn dispatch_tool(
                 .audio_path
                 .as_ref()
                 .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()));
-            let mut summary = json!({
+            let summary = json!({
                 "title":res.title, "models":res.models, "chunks_processed":res.chunks_processed,
                 "raw_turns":res.raw_turns, "merged_turns":res.merged_turns, "words":res.words,
                 "out":out, "audio_path":audio_path, "indexed_doc_id":res.indexed_doc_id,
                 "embedded":res.embedded, "warnings":res.warnings, "failed_parts":res.failed_parts,
             });
-            let mut content = Vec::new();
-            if detailed || out.is_none() {
-                content.push(text(res.rendered));
-            } else {
-                summary["preview"] = json!(res.rendered.chars().take(1200).collect::<String>());
-            }
-            content.push(text(summary.to_string()));
-            return Ok(json!({"content":content, "isError":!res.failed_parts.is_empty()}));
+            return Ok(rendered_response(
+                summary,
+                res.rendered,
+                detailed,
+                !res.failed_parts.is_empty(),
+            ));
+        }
+        "transcribe_lyrics" => {
+            let client = gemini(key)?;
+            let input = args["input"].as_str().unwrap();
+            let audio = save_audio_path(args);
+            let (destination, warning) = output_for(args, audio.as_deref(), None)?;
+            let format = LyricsFormat::parse(args["format"].as_str().unwrap_or("md"))?;
+            let model = args["model"].as_str().unwrap_or(DEFAULT_MODEL);
+            let res =
+                transcribe_lyrics(&client, input, format, model, audio.as_deref(), report).await?;
+            return Ok(lyrics_response(res, destination, warning, detailed));
         }
         "analyze_audio" => {
             let client = gemini(key)?;
@@ -398,6 +459,51 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_return_a_preview_or_full_content_and_preserve_previous_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let rendered = "[00:03.50] Hello\n".repeat(100);
+        for (detailed, inline) in [(false, false), (true, false), (false, true)] {
+            let res = LyricsResult {
+                title: "Song".into(),
+                default_filename: "Song.lrc".into(),
+                audio_path: None,
+                rendered: rendered.clone(),
+                lines: 100,
+                bpm: "90".into(),
+                key: "C".into(),
+                mood: "Light".into(),
+                models: vec!["gemini-4-hydrogen".into(), "gemini-transcribe-1".into()],
+            };
+            let dest = if inline {
+                Output::Inline
+            } else {
+                Output::Directory(dir.path().to_owned())
+            };
+            let reply = lyrics_response(res, dest, None, detailed);
+            assert_eq!(reply["isError"], false);
+            let content = reply["content"].as_array().unwrap();
+            let summary: Value =
+                serde_json::from_str(content.last().unwrap()["text"].as_str().unwrap()).unwrap();
+            assert_eq!(summary["models"][1], "gemini-transcribe-1");
+            assert_eq!(summary["bpm"], "90");
+            assert_eq!(summary["out"].is_null(), inline);
+            if detailed || inline {
+                assert_eq!(content[0]["text"], rendered);
+                assert_eq!(content.len(), 2);
+            } else {
+                assert_eq!(content.len(), 1);
+                assert_eq!(summary["preview"].as_str().unwrap().len(), 1200);
+            }
+        }
+        for filename in ["Song.lrc", "Song (2).lrc"] {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(filename)).unwrap(),
+                rendered
+            );
+        }
+    }
+
+    #[test]
     fn validates_tools_and_plugin_configurations() {
         for value in [json!(true), json!(false), json!("audio.mp3")] {
             let args = json!({"input":"a.wav", "save_audio":value, "format":"vtt", "language_codes":["en","es"]});
@@ -411,10 +517,29 @@ mod tests {
         ] {
             assert!(validate_arguments("transcribe_media", &args).is_err());
         }
-        assert_eq!(MANIFEST["tools"].as_array().unwrap().len(), 4);
+        for format in ["md", "lrc", "srt"] {
+            validate_arguments("transcribe_lyrics", &json!({"input":"song.wav", "format":format, "save_audio":true, "response_format":"detailed"})).unwrap();
+        }
+        for args in [
+            json!({}),
+            json!({"input":"song.wav","format":"vtt"}),
+            json!({"input":"song.wav","response_format":"verbose"}),
+            json!({"input":"song.wav","model":""}),
+        ] {
+            assert!(validate_arguments("transcribe_lyrics", &args).is_err());
+        }
+        assert_eq!(MANIFEST["tools"].as_array().unwrap().len(), 5);
         for tool in MANIFEST["tools"].as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
             assert!(include_str!("../../../docs/mcp.md").contains(name));
+            for skill in [
+                include_str!("../../../plugins/claude/skills/aurascribe/SKILL.md"),
+                include_str!("../../../plugins/antigravity/skills/aurascribe/SKILL.md"),
+                include_str!("../../../plugins/openai/SKILL.md"),
+                include_str!("../../../plugins/hermes/SKILL.md"),
+            ] {
+                assert!(skill.contains(name));
+            }
             assert!(!tool["inputSchema"]["properties"]
                 .as_object()
                 .unwrap()

@@ -1,0 +1,104 @@
+{
+  "transcript": {
+    "title": "Sound check",
+    "source": "check.wav",
+    "model": "gemini-transcribe-1",
+    "candidate_speakers": ["Ari", "Sam"],
+    "parts": [
+      {
+        "part_number": 1,
+        "time_range": "00:00:00 - 00:00:05",
+        "speaker_map": [["Speaker 1", "Ari"], ["Speaker 2", "Likely Sam"]],
+        "turns": [
+          {"speaker": "Ari", "text": "Left & right?", "start": "00:00.125", "end": "00:01.500"},
+          {"speaker": "Likely Sam", "text": "Ready.", "start": "00:03.200", "end": "00:04.025"}
+        ]
+      }
+    ],
+    "high_confidence": 1,
+    "medium_confidence": 1,
+    "unconfirmed": 0,
+    "include_timestamps": true,
+    "expected": {
+      "md": "# Sound check - Named Transcript\n\n- **Source:** check.wav\n- **Speakers / Roster:** Ari, Sam\n- **Transcription:** `gemini-transcribe-1` | **Speaker attribution:** Transcript-based matching against 2 candidate speakers\n- **Attribution coverage:** 1 high-confidence, 1 medium-confidence (`Likely ...`), 0 unconfirmed speaker slots across 1 part\n\n---\n\n> **Speakers:** Speaker 1 -> Ari | Speaker 2 -> Likely Sam\n\n**Ari** `[00:00.125 - 00:01.500]`: Left & right?\n\n**Likely Sam** `[00:03.200 - 00:04.025]`: Ready.\n",
+      "txt": "[00:00.125 - 00:01.500] Ari: Left & right?\n\n[00:03.200 - 00:04.025] Likely Sam: Ready.\n",
+      "json": "{\n  \"model\": \"gemini-transcribe-1\",\n  \"source\": \"check.wav\",\n  \"title\": \"Sound check\",\n  \"turns\": [\n    {\n      \"end\": \"00:01.500\",\n      \"speaker\": \"Ari\",\n      \"start\": \"00:00.125\",\n      \"text\": \"Left & right?\"\n    },\n    {\n      \"end\": \"00:04.025\",\n      \"speaker\": \"Likely Sam\",\n      \"start\": \"00:03.200\",\n      \"text\": \"Ready.\"\n    }\n  ]\n}",
+      "srt": "1\n00:00:00,125 --> 00:00:01,500\nAri: Left & right?\n\n2\n00:00:03,200 --> 00:00:04,025\nLikely Sam: Ready.\n\n",
+      "vtt": "WEBVTT\n\n00:00:00.125 --> 00:00:01.500\nAri: Left &amp; right?\n\n00:00:03.200 --> 00:00:04.025\nLikely Sam: Ready.\n\n"
+    }
+  },
+  "lyrics": {
+    "title": "Lantern",
+    "bpm": "108",
+    "key": "D minor",
+    "mood": "Hopeful",
+    "sections": [
+      {"label": "Verse 1", "lines": ["One lantern", "Two shadows"]},
+      {"label": "Chorus", "lines": ["Glow (glow!)"]},
+      {"label": "Outro", "lines": ["Glow (glow!)"]}
+    ],
+    "words": [
+      {"text": "one", "start_ms": 1205, "end_ms": 1620},
+      {"text": "lantern,", "start_ms": 1660, "end_ms": 2360},
+      {"text": "two", "start_ms": 2960, "end_ms": 3400},
+      {"text": "shadows", "start_ms": 3500, "end_ms": 4200},
+      {"text": "Glow", "start_ms": 59995, "end_ms": 60200},
+      {"text": "glow", "start_ms": 60400, "end_ms": 61840},
+      {"text": "Glow", "start_ms": 73130, "end_ms": 73820},
+      {"text": "glow", "start_ms": 74000, "end_ms": 74960}
+    ],
+    "expected": {
+      "md": "# Lantern - Lyrics\n\n- **BPM:** 108\n- **Key:** D minor\n- **Mood:** Hopeful\n\n---\n\n[Verse 1]\n\nOne lantern  \nTwo shadows\n\n[Chorus]\n\nGlow (glow!)\n\n[Outro]\n\nGlow (glow!)\n",
+      "lrc": "[00:01.20] One lantern\n[00:02.96] Two shadows\n[00:59.99] Glow (glow!)\n[01:13.13] Glow (glow!)\n",
+      "srt": "1\n00:00:01,205 --> 00:00:02,360\nOne lantern\n\n2\n00:00:02,960 --> 00:00:04,200\nTwo shadows\n\n3\n00:00:59,995 --> 00:01:01,840\nGlow (glow!)\n\n4\n00:01:13,130 --> 00:01:14,960\nGlow (glow!)\n\n"
+    }
+  },
+  "lyricsCases": [
+    {
+      "title": "Lantern",
+      "bpm": "108",
+      "key": "D minor",
+      "mood": "Hopeful",
+      "sections": [
+        {"label": "Verse 1", "lines": ["One lantern", "Two shadows"]},
+        {"label": "Chorus", "lines": ["Glow (glow!)"]},
+        {"label": "Outro", "lines": ["Glow (glow!)"]}
+      ],
+      "words": [
+        {"text": "one", "start_ms": 1205, "end_ms": 1620},
+        {"text": "lantern,", "start_ms": 1660, "end_ms": 2360},
+        {"text": "two", "start_ms": 2960, "end_ms": 3400},
+        {"text": "shadows", "start_ms": 3500, "end_ms": 4200},
+        {"text": "Glow", "start_ms": 59995, "end_ms": 60200},
+        {"text": "Glow", "start_ms": 73130, "end_ms": 73820}
+      ],
+      "expected": {
+        "md": "# Lantern - Lyrics\n\n- **BPM:** 108\n- **Key:** D minor\n- **Mood:** Hopeful\n\n---\n\n[Verse 1]\n\nOne lantern  \nTwo shadows\n\n[Chorus]\n\nGlow (glow!)\n\n[Outro]\n\nGlow (glow!)\n",
+        "lrc": "[00:01.20] One lantern\n[00:02.96] Two shadows\n[00:59.99] Glow (glow!)\n[01:13.13] Glow (glow!)\n",
+        "srt": "1\n00:00:01,205 --> 00:00:02,360\nOne lantern\n\n2\n00:00:02,960 --> 00:00:04,200\nTwo shadows\n\n3\n00:00:59,995 --> 00:01:00,200\nGlow (glow!)\n\n4\n00:01:13,130 --> 00:01:13,820\nGlow (glow!)\n\n"
+      }
+    },
+    {
+      "title": "星光",
+      "bpm": "96",
+      "key": "G",
+      "mood": "Calm",
+      "sections": [{"label": "Verse 1", "lines": ["星光，星光", "照我回家"]}],
+      "words": [
+        {"text": "星", "start_ms": 220, "end_ms": 650},
+        {"text": "光", "start_ms": 660, "end_ms": 1100},
+        {"text": "星", "start_ms": 1330, "end_ms": 1520},
+        {"text": "光", "start_ms": 1910, "end_ms": 2380},
+        {"text": "照", "start_ms": 3195, "end_ms": 3600},
+        {"text": "我", "start_ms": 3610, "end_ms": 3880},
+        {"text": "回", "start_ms": 3950, "end_ms": 4400},
+        {"text": "家", "start_ms": 4420, "end_ms": 5200}
+      ],
+      "expected": {
+        "md": "# 星光 - Lyrics\n\n- **BPM:** 96\n- **Key:** G\n- **Mood:** Calm\n\n---\n\n[Verse 1]\n\n星光，星光  \n照我回家\n",
+        "lrc": "[00:00.22] 星光，星光\n[00:03.19] 照我回家\n",
+        "srt": "1\n00:00:00,220 --> 00:00:02,380\n星光，星光\n\n2\n00:00:03,195 --> 00:00:05,200\n照我回家\n\n"
+      }
+    }
+  ]
+}

@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   prepare:
-    if: "!contains(github.event.head_commit.message, '[skip release]')"
+    if: github.repository == 'aunysillyme-dev/aurascribe' && !contains(github.event.head_commit.message, '[skip release]')
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.ver.outputs.tag }}
@@ -34,33 +34,25 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
+      - name: Verify package contents and workspace versions
+        run: node --test scripts/package.test.cjs
       - name: Resolve or auto-bump version
         id: ver
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
-            VER="${TAG#v}"
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            echo "version=$VER" >> "$GITHUB_OUTPUT"
-            echo "ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            VER="${TAG#v}"
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            echo "version=$VER" >> "$GITHUB_OUTPUT"
-            echo "ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
           CUR_VER=$(node -p "require('./package.json').version")
+          TAG_SHA=$(git rev-parse -q --verify "refs/tags/v${CUR_VER}^{commit}" || true)
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" || "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${REQUESTED_TAG:-$GITHUB_REF_NAME}"
+            if [[ "$TAG" != "v$CUR_VER" || ( -n "$TAG_SHA" && "$TAG_SHA" != "$GITHUB_SHA" ) ]]; then
+              echo "::error::Release tag must match the checked-out version and commit"
+              exit 1
+            fi
           # Bump when this version is already taken: its tag exists on another
           # commit, or npm already has it. A release is never rebuilt over an
           # existing tag, so published binaries always match their tag.
-          TAG_SHA=$(git rev-parse -q --verify "refs/tags/v${CUR_VER}^{commit}" || true)
-          if { [[ -n "$TAG_SHA" && "$TAG_SHA" != "$(git rev-parse HEAD)" ]]; } || npm view "aurascribe@${CUR_VER}" version >/dev/null 2>&1; then
+          elif { [[ -n "$TAG_SHA" && "$TAG_SHA" != "$GITHUB_SHA" ]]; } || npm view "aurascribe@${CUR_VER}" version >/dev/null 2>&1; then
             NEXT_VER=$(node -e "const [a,b,c] = process.argv[1].split('.').map(Number); console.log(\`\${a}.\${b}.\${c+1}\`);" "$CUR_VER")
             node -e "
               const fs = require('fs');
@@ -75,18 +67,17 @@ jobs:
             git add package.json Cargo.toml Cargo.lock plugins/antigravity/plugin.json plugins/claude/.claude-plugin/plugin.json
             git commit -m "chore(release): v${NEXT_VER} [skip release]"
             git tag -a "v${NEXT_VER}" -m "AuraScribe v${NEXT_VER}"
-            git push origin HEAD:main
-            git push origin "v${NEXT_VER}"
-            echo "tag=v${NEXT_VER}" >> "$GITHUB_OUTPUT"
-            echo "version=${NEXT_VER}" >> "$GITHUB_OUTPUT"
-            echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          else
-            git tag -a "v${CUR_VER}" -m "AuraScribe v${CUR_VER}" || true
-            git push origin "v${CUR_VER}" || true
-            echo "tag=v${CUR_VER}" >> "$GITHUB_OUTPUT"
-            echo "version=${CUR_VER}" >> "$GITHUB_OUTPUT"
-            echo "ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            git push --atomic origin HEAD:main "refs/tags/v${NEXT_VER}"
+            CUR_VER="$NEXT_VER"
+            TAG_SHA=$(git rev-parse HEAD)
           fi
+          if [[ -z "$TAG_SHA" ]]; then
+            git tag "v${CUR_VER}"
+            git push origin "refs/tags/v${CUR_VER}"
+          fi
+          echo "tag=v${CUR_VER}" >> "$GITHUB_OUTPUT"
+          echo "version=${CUR_VER}" >> "$GITHUB_OUTPUT"
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build-linux:
     needs: prepare
@@ -107,7 +98,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - name: Build release binary
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }}
+          test "$(target/${{ matrix.target }}/release/aurascribe --version)" = "aurascribe ${{ needs.prepare.outputs.version }}"
       - name: Package tarball and SHA256 checksum
         run: |
           FILE="aurascribe-${{ matrix.target }}.tar.gz"
@@ -142,6 +135,7 @@ jobs:
         run: |
           cargo build --locked --release --target aarch64-apple-darwin
           cargo build --locked --release --target x86_64-apple-darwin
+          test "$(target/x86_64-apple-darwin/release/aurascribe --version)" = "aurascribe ${{ needs.prepare.outputs.version }}"
       - name: Package tarballs and SHA256 checksums
         run: |
           for T in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -177,7 +171,7 @@ jobs:
           body=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""')
           if [[ -z "$body" ]]; then
             notes=$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" --jq .body)
-              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file - --latest <<< "$notes"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file - --latest <<< "$notes"
           else
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest
           fi

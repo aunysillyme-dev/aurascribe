@@ -1,15 +1,17 @@
 # AuraScribe
 
-> A fast Rust audio and video transcription CLI, MCP server, and agent plugin powered by Gemini Transcribe 1 for speaker-diarized Markdown, custom vocabularies, and compact SQLite hybrid search.
+> A Rust CLI, MCP server and browser app for Gemini transcription, synced lyrics, audio Q&A and transcript search.
 
 Install: `curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash`
 
 ## Docs
+- [AuraScribe web app](https://aurascribe.aunysillyme.dev): Named transcripts, lyrics, search and audio Q&A
+- [Song lyrics](https://github.com/aunysillyme-dev/aurascribe#song-lyrics): Run `aurascribe lyrics song.wav --format lrc` or call `transcribe_lyrics`. Default Markdown includes BPM, key and mood. LRC and SRT use `gemini-transcribe-1` word timing.
 - [Project, examples and versions](https://aunysillyme.dev/projects/aurascribe/)
 - [README](https://github.com/aunysillyme-dev/aurascribe/blob/main/README.md): Overview, supported audio/video formats, commands, and common questions
 - [Install and configuration](https://github.com/aunysillyme-dev/aurascribe/blob/main/docs/install.md): Binary install, Cargo build, BYOK GEMINI_API_KEY setup, ffmpeg and yt-dlp companions
 - [Supported audio and video formats](https://github.com/aunysillyme-dev/aurascribe/blob/main/docs/formats.md): Complete list of audio/video containers, URLs, X Spaces, podcasts, and custom vocabulary options
-- [MCP server and tool schemas](https://github.com/aunysillyme-dev/aurascribe/blob/main/docs/mcp.md): Embedded stdio MCP server reference for transcribe_media, analyze_audio, search_transcript_index, and get_transcript_section
+- [MCP server and tool schemas](https://github.com/aunysillyme-dev/aurascribe/blob/main/docs/mcp.md): Embedded stdio MCP server reference for transcribe_media, transcribe_lyrics, analyze_audio, search_transcript_index, and get_transcript_section
 
 ## Plugins
 - [Anthropic Claude Code plugin](https://github.com/aunysillyme-dev/aurascribe/tree/main/plugins/claude): Claude Code plugin manifest, skill, and stdio MCP config

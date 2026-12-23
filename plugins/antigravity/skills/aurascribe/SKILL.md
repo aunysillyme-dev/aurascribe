@@ -1,6 +1,6 @@
 ---
 name: aurascribe
-description: Fast audio and video transcription, speaker-named Markdown grouping, audio analysis, and compact SQLite hybrid search powered by Gemini Transcribe 1 via the aurascribe CLI and MCP server.
+description: Transcribe speech and songs, export synced lyrics, analyze audio and search transcripts with the AuraScribe CLI and MCP server.
 ---
 
 # AuraScribe
@@ -14,11 +14,14 @@ Use `aurascribe` (CLI or MCP server) whenever the user wants to transcribe or se
 
 ## MCP tools
 - `transcribe_media` accepts `language_codes` and a transcript format including `srt` and `vtt`. Set `out` to a file, directory, or `-` for inline text.
+- Use `transcribe_lyrics` for songs. Choose `md` (default) for sections, backing vocals, BPM, key and mood, or `lrc` or `srt` for word-aligned lines. Set `response_format` to `detailed` for complete lyrics, or `concise` for a preview and metadata.
 - `analyze_audio` takes a short local audio file and a question.
 - `search_transcript_index` and `get_transcript_section` read an existing index.
 - Set `response_format` to `detailed` for full transcription or search results.
 
 ## Common commands
+- Sync song lyrics and save a 128 kbps MP3:
+  `aurascribe lyrics song.wav --format lrc --save-audio`
 - Transcribe with real speaker names and clean grouped Markdown:
   `aurascribe transcribe <input> --speakers "Host,Guest" --out transcript.md`
 - Transcribe and index for fast semantic search:

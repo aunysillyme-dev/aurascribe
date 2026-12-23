@@ -1,8 +1,8 @@
 {
   "name": "aurascribe",
   "displayName": "AuraScribe",
-  "version": "0.1.7",
-  "description": "Fast audio and video transcription CLI and MCP server powered by Gemini Transcribe 1: speaker diarization, clean Markdown, hybrid search, and agent plugins.",
+  "version": "0.1.8",
+  "description": "Transcribe audio and video with speaker names, sync song lyrics, analyze audio and search transcripts with Gemini.",
   "logo": "assets/logo.svg",
   "author": "Auny (@AunySillyMe)",
   "repository": "https://github.com/aunysillyme-dev/aurascribe",
@@ -13,6 +13,7 @@
   "mcpServers": "mcp_config.json",
   "suggestedPrompts": [
     "Transcribe this audio or video file with speaker names into clean Markdown",
+    "Sync this song's lyrics and export an LRC file",
     "Transcribe and index this recording so I can search what each speaker said",
     "Analyze the tone and key takeaways of this audio clip"
   ]

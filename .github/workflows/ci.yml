@@ -23,10 +23,10 @@ jobs:
           ffprobe -version
       - name: Run cargo test
         run: cargo test --workspace --locked
-      - name: Check installer and launcher
+      - name: Check installer, launcher and npm package
         run: |
           bash -n scripts/install.sh
-          node --test scripts/launcher.test.cjs
+          node --test scripts/launcher.test.cjs scripts/package.test.cjs
       - name: Check prose rules (no em dashes in README)
         run: '! grep -q "—" README.md'
       - name: Check CLAUDE.md imports AGENTS.md
@@ -40,3 +40,19 @@ jobs:
         with:
           toolchain: "1.89.0"
       - run: cargo check --workspace --locked
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Check initial JS and CSS size
+        run: node scripts/check-size.mjs

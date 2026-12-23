@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AuraScribe | Transcribe audio and video with Gemini</title>
+    <meta name="description" content="Use AuraScribe to transcribe audio and video with Gemini, search by speaker or sync lyrics to a song. Work in your browser, terminal or MCP client." />
+    <link rel="canonical" href="https://aurascribe.aunysillyme.dev/" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="license" href="/third-party-notices.txt" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://aurascribe.aunysillyme.dev/" />
+    <meta property="og:title" content="AuraScribe | Transcribe audio and video with Gemini" />
+    <meta property="og:description" content="Name speakers, create synced lyrics, search transcripts and ask questions about recordings with your own Gemini API key." />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "@id": "https://aurascribe.aunysillyme.dev/#app",
+        "name": "AuraScribe",
+        "url": "https://aurascribe.aunysillyme.dev/",
+        "description": "Use AuraScribe to transcribe audio and video with Gemini, search by speaker or sync lyrics to a song. Work in your browser, terminal or MCP client.",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "Web, macOS, Windows, Linux",
+        "author": {
+          "@type": "Person",
+          "name": "Auny",
+          "url": "https://aunysillyme.dev/"
+        },
+        "sameAs": "https://github.com/aunysillyme-dev/aurascribe",
+        "license": "https://github.com/aunysillyme-dev/aurascribe/blob/main/LICENSE",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+      }
+    </script>
+    <script type="application/ld+json" id="faq">
+      {
+        "@context": "https://schema.org",
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "How do I transcribe a video with speaker names?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Choose a video in AuraScribe and enter your Gemini API key. Add the names you know before transcribing, then review and rename speakers in the transcript."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How do I turn a song into synced lyrics?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Open Lyrics, choose your recording and generate timed lyrics. Play the song to check the timing, then download an LRC file for a compatible music player."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How can I search a transcript by speaker?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Open Search with your transcript, enter a phrase or topic and select a speaker to see only their remarks."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can I ask Gemini questions about a recording?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. Choose your audio or video and ask a specific question, such as “Which decisions did the speakers make?” AuraScribe sends the audio and question directly to Gemini."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Where does AuraScribe send my audio and API key?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Your browser extracts audio from video locally. When you run a Gemini task, your browser sends the request and your key directly to Google. AuraScribe has no upload server. Gemini usage limits and charges depend on your Google account."
+            }
+          }
+        ]
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>
+      Enable JavaScript to transcribe audio and video with Gemini in your browser,
+      or use the <a href="https://github.com/aunysillyme-dev/aurascribe">AuraScribe CLI and MCP server</a>.
+    </noscript>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

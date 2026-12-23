@@ -1,6 +1,6 @@
 {
   "name": "aurascribe",
-  "description": "Fast audio and video transcription CLI and MCP server powered by Gemini Transcribe 1: speaker diarization, clean Markdown, hybrid search, and agent plugins.",
+  "description": "Transcribe audio and video with speaker names, sync song lyrics, analyze audio and search transcripts with Gemini.",
   "transport": {
     "type": "stdio",
     "command": "aurascribe",
@@ -104,6 +104,46 @@
         "required": [
           "input"
         ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "transcribe_lyrics",
+      "description": "Transcribe a song into Markdown with section labels, backing vocals, BPM, key and mood, or sync lines to Gemini word timestamps for LRC or SRT.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Local audio/video file or supported URL"
+          },
+          "format": {
+            "type": "string",
+            "enum": ["md", "lrc", "srt"],
+            "default": "md"
+          },
+          "out": {
+            "type": "string",
+            "description": "File or directory, or - for inline text. Defaults to <Title> Lyrics.md, <Title>.lrc or <Title> Lyrics.srt."
+          },
+          "save_audio": {
+            "type": ["string", "boolean"],
+            "description": "128 kbps MP3 path or existing directory, true for <Title> Audio.mp3, false to skip."
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "default": "gemini-4-hydrogen",
+            "description": "Lyrics model with gemini-3.5-flash fallback. Synced formats also call gemini-transcribe-1."
+          },
+          "response_format": {
+            "type": "string",
+            "enum": ["concise", "detailed"],
+            "default": "concise"
+          }
+        },
+        "required": ["input"],
         "additionalProperties": false
       }
     },

@@ -1,0 +1,9 @@
+User-agent: Googlebot
+User-agent: Bingbot
+User-agent: OAI-SearchBot
+User-agent: PerplexityBot
+User-agent: Claude-SearchBot
+User-agent: *
+Allow: /
+
+Sitemap: https://aurascribe.aunysillyme.dev/sitemap.xml
