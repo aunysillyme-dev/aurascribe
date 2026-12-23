@@ -4,6 +4,7 @@ use anyhow::{ensure, Context, Result};
 use aurascribe_core::format::OutputFormat;
 use aurascribe_core::gemini::GeminiClient;
 use aurascribe_core::index::{SearchHit, TranscriptIndex};
+use aurascribe_core::lyrics::{transcribe_lyrics, LyricsFormat, DEFAULT_MODEL};
 use aurascribe_core::media::detect_mime;
 use aurascribe_core::pipeline::{run_transcription_pipeline, PipelineConfig};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -15,7 +16,7 @@ use tokio::io::AsyncReadExt;
 #[command(
     name = "aurascribe",
     version,
-    about = "Fast audio and video transcription CLI and MCP server powered by Gemini Transcribe 1"
+    about = "Transcribe speech and song lyrics, search transcripts or start the Gemini-powered MCP server"
 )]
 struct Cli {
     /// Prefer GEMINI_API_KEY. A command-line key is visible in process lists and shell history.
@@ -91,6 +92,23 @@ enum Commands {
         /// Optional title override
         #[arg(long)]
         title: Option<String>,
+    },
+    /// Transcribe song lyrics as structured Markdown or synced LRC or SRT
+    Lyrics {
+        /// Local audio/video file or supported URL
+        input: String,
+        /// Output file or directory (default: "<Title> Lyrics.md", "<Title>.lrc" or "<Title> Lyrics.srt"; "-" for stdout)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// LRC and SRT also request word timestamps from gemini-transcribe-1
+        #[arg(long, default_value = "md", value_parser = ["md", "lrc", "srt"])]
+        format: String,
+        /// Also save a 128 kbps MP3 (default: "<Title> Audio.mp3")
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_parser = parse_save_audio_value)]
+        save_audio: Option<PathBuf>,
+        /// Lyrics model, with automatic gemini-3.5-flash fallback
+        #[arg(long, default_value = DEFAULT_MODEL)]
+        model: String,
     },
     /// Analyze tone, emotion, emphasis, or ask questions over a recorded audio file
     Analyze {
@@ -219,6 +237,20 @@ enum Output {
 
 impl Output {
     fn prepare(out: Option<PathBuf>, cfg: &PipelineConfig) -> Result<Self> {
+        Self::for_paths(
+            out,
+            &cfg.input,
+            cfg.save_audio.as_deref(),
+            cfg.index_db.as_deref(),
+        )
+    }
+
+    fn for_paths(
+        out: Option<PathBuf>,
+        input: &str,
+        audio: Option<&Path>,
+        index: Option<&Path>,
+    ) -> Result<Self> {
         let requested = out.unwrap_or_default();
         if requested.as_os_str() == "-" {
             return Ok(Self::Inline);
@@ -247,14 +279,7 @@ impl Output {
             !absolute.exists() || absolute.is_file(),
             "Transcript destination must be a regular file"
         );
-        for path in [
-            Some(Path::new(&cfg.input)),
-            cfg.index_db.as_deref(),
-            cfg.save_audio.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for path in [Some(Path::new(input)), index, audio].into_iter().flatten() {
             if path.as_os_str().is_empty() {
                 continue;
             }
@@ -397,6 +422,44 @@ async fn main() -> Result<()> {
                 eprintln!("Saved MP3 audio to {}", ap.display());
             }
         }
+        Commands::Lyrics {
+            input,
+            out,
+            format,
+            save_audio,
+            model,
+        } => {
+            let client = gemini(cli.api_key.unwrap_or_default())?;
+            let destination = Output::for_paths(out, &input, save_audio.as_deref(), None)?;
+            let res = transcribe_lyrics(
+                &client,
+                &input,
+                LyricsFormat::parse(&format)?,
+                &model,
+                save_audio.as_deref(),
+                |_, _| {},
+            )
+            .await?;
+            if let Some(path) = destination.path(&res.default_filename) {
+                if let Err(err) = write_lyrics(&path, &res, destination.automatic()) {
+                    print!("{}", res.rendered);
+                    return Err(
+                        err.context("Lyrics sent to stdout because the file could not be saved")
+                    );
+                }
+                eprintln!(
+                    "Wrote {} ({} lines, {})",
+                    path.display(),
+                    res.lines,
+                    res.models.join(", ")
+                );
+            } else {
+                print!("{}", res.rendered);
+            }
+            if let Some(path) = res.audio_path {
+                eprintln!("Saved MP3 audio to {}", path.display());
+            }
+        }
         Commands::Analyze {
             input,
             question,
@@ -454,6 +517,20 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn write_lyrics(
+    path: &Path,
+    res: &aurascribe_core::lyrics::LyricsResult,
+    automatic: bool,
+) -> Result<()> {
+    if let Some(audio) = &res.audio_path {
+        ensure!(
+            !path.exists() || path.canonicalize()? != audio.canonicalize()?,
+            "Choose separate lyrics and MP3 paths"
+        );
+    }
+    write_transcript(path, &res.rendered, automatic)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +539,77 @@ mod tests {
         let mut full = vec!["aurascribe", "transcribe"];
         full.extend_from_slice(args);
         Cli::try_parse_from(&full).unwrap().command
+    }
+
+    #[test]
+    fn lyrics_defaults_and_explicit_flags() {
+        let Commands::Lyrics {
+            format,
+            out,
+            save_audio,
+            model,
+            ..
+        } = Cli::try_parse_from(["aurascribe", "lyrics", "song.wav"])
+            .unwrap()
+            .command
+        else {
+            panic!()
+        };
+        assert_eq!(format, "md");
+        assert_eq!(model, "gemini-4-hydrogen");
+        assert!(out.is_none() && save_audio.is_none());
+        for ext in ["lrc", "srt"] {
+            let Commands::Lyrics {
+                format,
+                out,
+                save_audio,
+                model,
+                ..
+            } = Cli::try_parse_from([
+                "aurascribe",
+                "lyrics",
+                "song.mp4",
+                "--format",
+                ext,
+                "--save-audio",
+                "--out",
+                "-",
+                "--model",
+                "custom",
+            ])
+            .unwrap()
+            .command
+            else {
+                panic!()
+            };
+            assert_eq!(format, ext);
+            assert_eq!(out, Some("-".into()));
+            assert_eq!(save_audio, Some(PathBuf::new()));
+            assert_eq!(model, "custom");
+        }
+        let Commands::Lyrics { save_audio, .. } = Cli::try_parse_from([
+            "aurascribe",
+            "lyrics",
+            "song.mp4",
+            "--save-audio",
+            "mix.mp3",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        assert_eq!(save_audio, Some("mix.mp3".into()));
+        assert!(
+            Cli::try_parse_from(["aurascribe", "lyrics", "song.wav", "--format", "vtt"]).is_err()
+        );
+        assert!(Output::for_paths(
+            Some("mix.mp3".into()),
+            "song.wav",
+            Some(Path::new("mix.mp3")),
+            None
+        )
+        .is_err());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::format::{
 };
 use crate::gemini::{GeminiClient, TranscribeOptions};
 use crate::index::{index_passages, TranscriptIndex};
-use crate::media::{export_audio_mp3, prepare_chunks, resolve_input};
+use crate::media::{prepare_chunks, resolve_input, PreparedMp3, CHUNK_SECS};
 
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
@@ -81,21 +81,12 @@ pub async fn run_transcription_pipeline_with_progress(
     let requested = cfg.save_audio.clone();
     let audio_name = default_audio_filename(&title);
     let source_path = resolved.local_audio_path;
-    let (_tmp, chunks, audio_path) = tokio::task::spawn_blocking(move || {
-        let audio_path = requested.map(|path| {
-            if path.as_os_str().is_empty() {
-                PathBuf::from(&audio_name)
-            } else if path.is_dir() {
-                path.join(&audio_name)
-            } else {
-                path
-            }
-        });
-        if let Some(dest) = &audio_path {
-            export_audio_mp3(&source_path, dest)?;
-        }
+    let (_tmp, chunks, audio) = tokio::task::spawn_blocking(move || {
+        let audio = requested
+            .map(|path| PreparedMp3::new(&source_path, &path, &audio_name, true))
+            .transpose()?;
         let chunks = prepare_chunks(&source_path, tmp.path())?;
-        Ok::<_, anyhow::Error>((tmp, chunks, audio_path))
+        Ok::<_, anyhow::Error>((tmp, chunks, audio))
     })
     .await??;
 
@@ -149,7 +140,7 @@ pub async fn run_transcription_pipeline_with_progress(
     results.sort_by_key(|(idx, _)| *idx);
     let recording = Recording {
         title,
-        audio_path,
+        audio,
         candidate_speakers,
         index,
         warnings,
@@ -165,7 +156,7 @@ pub async fn run_transcription_pipeline_with_progress(
 
 struct Recording {
     title: String,
-    audio_path: Option<PathBuf>,
+    audio: Option<PreparedMp3>,
     candidate_speakers: Vec<String>,
     index: Option<TranscriptIndex>,
     warnings: Vec<String>,
@@ -179,7 +170,7 @@ async fn finish_transcript(
 ) -> Result<PipelineResult> {
     let Recording {
         title,
-        audio_path,
+        audio,
         candidate_speakers,
         index,
         mut warnings,
@@ -366,6 +357,11 @@ async fn finish_transcript(
         }
     }
 
+    let audio_path = if failed_parts.is_empty() {
+        audio.map(PreparedMp3::persist).transpose()?
+    } else {
+        None
+    };
     Ok(PipelineResult {
         title,
         default_filename,
@@ -478,8 +474,6 @@ fn resolve_speaker(
     (scoped(&fallback), Confidence::Unconfirmed)
 }
 
-const CHUNK_SECS: u64 = 840;
-
 fn part_time_range(idx: usize, total_chunks: usize, turns: &[Turn]) -> String {
     let start_sec = (idx as u64) * CHUNK_SECS;
     let end_sec = if idx + 1 == total_chunks {
@@ -554,7 +548,7 @@ mod tests {
         };
         let recording = Recording {
             title: "A long recording".into(),
-            audio_path: None,
+            audio: None,
             candidate_speakers: vec![],
             index: Some(open_index(&db_path).unwrap()),
             warnings: vec![],

@@ -14,9 +14,17 @@
 [![Downloads](https://img.shields.io/github/downloads/aunysillyme-dev/aurascribe/total?style=flat-square&label=downloads&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://github.com/aunysillyme-dev/aurascribe/releases)
 [![Open in Codespaces](https://img.shields.io/badge/codespaces-try%20now-0E1712?style=flat-square&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://codespaces.new/aunysillyme-dev/aurascribe?quickstart=1)
 
-Use AuraScribe to transcribe audio and video with Gemini, then search the transcript by speaker from your terminal or MCP client.
+Use AuraScribe to transcribe audio and video with Gemini, search by speaker or sync lyrics to a song. Work in your browser, terminal or MCP client.
 
-[Project and documentation](https://aunysillyme.dev/projects/aurascribe/) · [Install](docs/install.md) · [Caption formats](docs/formats.md)
+[Open AuraScribe](https://aurascribe.aunysillyme.dev) · [Install the CLI](docs/install.md) · [Song lyrics](#song-lyrics) · [Caption formats](docs/formats.md)
+
+### In your browser
+
+Open [the web app](https://aurascribe.aunysillyme.dev) to transcribe a recording, edit speaker names, download synced lyrics, search a transcript or ask a question about the audio. Bring your Gemini API key. The browser sends the audio directly to Gemini for processing.
+
+For media conversion, the site serves its own copy of `@ffmpeg/core` (GPL-2.0-or-later). See the [third-party notices](web/public/third-party-notices.txt).
+
+### In your terminal
 
 Set `GEMINI_API_KEY` in your environment and install FFmpeg with ffprobe for duration checks and audio extraction. With Node.js 18 or newer, try:
 
@@ -92,9 +100,10 @@ AuraScribe runs with your own `GEMINI_API_KEY` and writes no telemetry. Full ins
 | **Chunked Diarization Engine** | Splits long recordings into parts and labels speakers independently in each part |
 | **Custom Vocabulary Biasing** | Reserves space for speaker names first, then adds vocabulary within a combined 1,000-term limit |
 | **Speaker Naming & Turn Grouping** | Suggests names from your list, groups consecutive speech and marks uncertain matches for review |
+| **Song lyrics (`lyrics`)** | Gives you a structured lyric sheet, a synced LRC file or one SRT cue per sung line |
 | **Audio Understanding (`analyze`)** | Calls `gemini-4-hydrogen` directly on audio for tone, emotion, emphasis, and targeted Q&A |
 | **Compact Hybrid Search (`search`)** | Stores speaker-labeled turns in a portable SQLite database with FTS5 + 768-dim `gemini-embedding-001` cosine search |
-| **Embedded MCP Server (`mcp`)** | Exposes 4 structured tools over stdio for Claude Code, OpenAI Codex, Hermes, and Google Antigravity |
+| **Embedded MCP Server (`mcp`)** | Exposes 5 structured tools over stdio for Claude Code, OpenAI Codex, Hermes, and Google Antigravity |
 
 > [!TIP]
 > Choose **Open in Codespaces** and wait for the container to build AuraScribe and install FFmpeg and yt-dlp. Add `GEMINI_API_KEY` as a Codespaces secret for transcription.
@@ -138,6 +147,21 @@ flowchart LR
   aurascribe mcp
   ```
 
+### Song lyrics
+
+```bash
+aurascribe lyrics Lantern.wav
+aurascribe lyrics Lantern.wav --format lrc --save-audio
+aurascribe lyrics Lantern.wav --format srt --out captions.srt
+aurascribe lyrics Lantern.wav --model gemini-3.5-flash --out -
+```
+
+The first command writes `Lantern Lyrics.md` with estimated BPM, key and mood. The sheet uses `[Intro]`, `[Verse 1]`, `[Verse 2]`, `[Pre-Chorus]`, `[Chorus]`, `[Bridge]` and `[Outro]` where sung. Backing vocals appear in parentheses.
+
+Choose `--format lrc` for `Lantern.lrc` with lines like `[00:01.20] One lantern`, or `--format srt` for `Lantern Lyrics.srt`. Use `--out` for a file or directory and `--out -` for stdout. `--save-audio` adds `Lantern Audio.mp3` at 128 kbps. Automatic names get a numbered suffix on reruns. Supply a file path after the flag to name or replace the MP3 yourself.
+
+`--model` defaults to `gemini-4-hydrogen` with `gemini-3.5-flash` fallback when unavailable. LRC and SRT also send each sung part to `gemini-transcribe-1` for word timestamps. The first and last matching words anchor each line. If a line has no match, use `--format md` for the untimed sheet. For MCP, call [`transcribe_lyrics`](docs/mcp.md#transcribe-lyrics).
+
 
 <p align="center"><img src="docs/readme/divider.svg" alt="" width="960" height="3"></p>
 
@@ -171,13 +195,15 @@ For hosted media, install `yt-dlp` before the transcription step. This example r
 ```yaml
 - uses: actions/checkout@v7
 - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-- uses: aunysillyme-dev/aurascribe@v0.1.7
+- uses: aunysillyme-dev/aurascribe@v0.1.8
   with:
     input: "interview.mp4"
     speakers: "Host Name,Guest Name"
     out: "transcript.md"
     gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
 ```
+
+For a song, use `command: lyrics`, `format: lrc` and `out: Lantern.lrc` with the song as `input`. Use `save-audio: true` for the MP3 copy.
 
 </details>
 

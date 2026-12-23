@@ -23,3 +23,4 @@ AuraScribe is a Rust workspace (`crates/aurascribe-core` + `crates/aurascribe-cl
 2. `analyze_audio`
 3. `search_transcript_index` (supports `response_format`: `concise` | `detailed`)
 4. `get_transcript_section`
+5. `transcribe_lyrics` (supports `format`: `md` | `lrc` | `srt`, `response_format`: `concise` | `detailed`)

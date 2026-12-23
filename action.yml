@@ -1,5 +1,5 @@
 name: "AuraScribe Transcribe"
-description: "Fast audio and video transcription with Gemini Transcribe 1: speaker diarization, grouped Markdown, SQLite hybrid search."
+description: "Transcribe speech or songs with Gemini. Export named transcripts, lyrics, synced LRC and subtitles."
 author: "Auny (@AunySillyMe)"
 branding:
   icon: "mic"
@@ -11,10 +11,18 @@ inputs:
   gemini-api-key:
     description: "Gemini API key (BYOK)"
     required: true
-  out:
-    description: "Output transcript file path"
+  command:
+    description: "Choose transcribe for speech or lyrics for songs"
     required: false
-    default: "transcript.md"
+    default: "transcribe"
+  model:
+    description: "Optional override for the selected command's Gemini model"
+    required: false
+    default: ""
+  out:
+    description: "Output file (defaults to transcript.md for speech or lyrics.<format> for songs)"
+    required: false
+    default: ""
   speakers:
     description: "Optional comma-separated speaker names for attribution and custom vocabulary"
     required: false
@@ -24,7 +32,7 @@ inputs:
     required: false
     default: "verbatim"
   format:
-    description: "Output format: md, txt, json, srt, or vtt"
+    description: "Speech: md, txt, json, srt, vtt. Lyrics: md, lrc, srt."
     required: false
     default: "md"
   language:
@@ -45,8 +53,8 @@ inputs:
     default: ""
 outputs:
   transcript-path:
-    description: "Path to the generated transcript file"
-    value: ${{ inputs.out }}
+    description: "Path to the generated transcript or lyrics file"
+    value: ${{ steps.render.outputs.path }}
   index-path:
     description: "Path to the SQLite hybrid search index (if --index was set)"
     value: ${{ inputs.index }}
@@ -69,9 +77,12 @@ runs:
         export AURASCRIBE_VERSION
         bash "$GITHUB_ACTION_PATH/scripts/install.sh"
     - name: Run AuraScribe transcription
+      id: render
       shell: bash
       env:
         GEMINI_API_KEY: ${{ inputs.gemini-api-key }}
+        AS_COMMAND: ${{ inputs.command }}
+        AS_MODEL: ${{ inputs.model }}
         AS_INPUT: ${{ inputs.input }}
         AS_OUT: ${{ inputs.out }}
         AS_SPEAKERS: ${{ inputs.speakers }}
@@ -82,10 +93,28 @@ runs:
         AS_VOCAB: ${{ inputs.vocab }}
         AS_SAVE_AUDIO: ${{ inputs.save-audio }}
       run: |
-        ARGS=(transcribe "$AS_INPUT" --mode "$AS_MODE" --format "$AS_FORMAT" --out "$AS_OUT")
-        [ -n "$AS_SPEAKERS" ] && ARGS+=(--speakers "$AS_SPEAKERS")
-        [ -n "$AS_LANGUAGE" ] && ARGS+=(--language "$AS_LANGUAGE")
-        [ -n "$AS_INDEX" ] && ARGS+=(--index "$AS_INDEX")
-        [ -n "$AS_VOCAB" ] && ARGS+=(--vocab "$AS_VOCAB")
-        if [ "$AS_SAVE_AUDIO" = "true" ]; then ARGS+=(--save-audio); elif [ -n "$AS_SAVE_AUDIO" ]; then ARGS+=(--save-audio "$AS_SAVE_AUDIO"); fi
+        case "$AS_COMMAND" in
+          transcribe)
+            AS_OUT="${AS_OUT:-transcript.md}"
+            ARGS=(transcribe "$AS_INPUT" --mode "$AS_MODE")
+            [ -n "$AS_SPEAKERS" ] && ARGS+=(--speakers "$AS_SPEAKERS")
+            [ -n "$AS_LANGUAGE" ] && ARGS+=(--language "$AS_LANGUAGE")
+            [ -n "$AS_INDEX" ] && ARGS+=(--index "$AS_INDEX")
+            [ -n "$AS_VOCAB" ] && ARGS+=(--vocab "$AS_VOCAB")
+            ;;
+          lyrics)
+            AS_OUT="${AS_OUT:-lyrics.$AS_FORMAT}"
+            ARGS=(lyrics "$AS_INPUT")
+            ;;
+          *) echo "::error::Choose transcribe or lyrics for command."; exit 1 ;;
+        esac
+        [[ "$AS_OUT" != *$'\n'* && "$AS_OUT" != *$'\r'* ]] || exit 1
+        ARGS+=(--format "$AS_FORMAT" --out "$AS_OUT")
+        [ -n "$AS_MODEL" ] && ARGS+=(--model "$AS_MODEL")
+        case "$AS_SAVE_AUDIO" in
+          true) ARGS+=(--save-audio) ;;
+          false|"") ;;
+          *) ARGS+=(--save-audio "$AS_SAVE_AUDIO") ;;
+        esac
         "$RUNNER_TEMP/aurascribe-bin/aurascribe" "${ARGS[@]}"
+        printf 'path=%s\n' "$AS_OUT" >> "$GITHUB_OUTPUT"

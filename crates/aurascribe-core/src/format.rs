@@ -361,6 +361,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn named_transcript_matches_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../fixtures/formatters.json")).unwrap();
+        let f = &fixture["transcript"];
+        let parts: Vec<PartSection> = serde_json::from_value(f["parts"].clone()).unwrap();
+        let candidates: Vec<String> =
+            serde_json::from_value(f["candidate_speakers"].clone()).unwrap();
+        let meta = NamedTranscriptMeta {
+            title: f["title"].as_str().unwrap(),
+            source: f["source"].as_str().unwrap(),
+            model: f["model"].as_str().unwrap(),
+            candidate_speakers: &candidates,
+            parts: &parts,
+            high_confidence: f["high_confidence"].as_u64().unwrap() as usize,
+            medium_confidence: f["medium_confidence"].as_u64().unwrap() as usize,
+            unconfirmed: f["unconfirmed"].as_u64().unwrap() as usize,
+        };
+        for ext in ["md", "txt", "json", "srt", "vtt"] {
+            let actual = render_named_transcript(
+                &meta,
+                &parts[0].turns,
+                OutputFormat::parse(ext).unwrap(),
+                f["include_timestamps"].as_bool().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(actual, f["expected"][ext].as_str().unwrap(), "{ext}");
+        }
+    }
+
+    #[test]
     fn merges_consecutive_same_speaker_and_strips_timestamps() {
         let raw = "**[00:01.00 - 00:03.00] Speaker 1:** Hello there.\n**[00:03.20 - 00:06.50] Speaker 1:** Welcome back!\n**[00:07.00 - 00:09.00] Speaker 2:** Thanks for having me.\n";
         let turns = parse_raw_turns(raw);

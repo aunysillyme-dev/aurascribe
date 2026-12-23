@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::lyrics::{Lyrics, Word, LYRICS_PROMPT};
 use crate::media::MAX_INLINE_BYTES;
 
 const REQUEST_TIMEOUT: &str = "AURASCRIBE_GEMINI_TIMEOUT_SECS";
@@ -25,6 +26,7 @@ enum Operation {
     Transcribe,
     Attribute,
     Analyze,
+    Lyrics,
     Embed,
 }
 
@@ -97,6 +99,7 @@ impl GeminiClient {
             Operation::Transcribe => "transcribe",
             Operation::Attribute => "speaker attribution",
             Operation::Analyze => "analyze_audio",
+            Operation::Lyrics => "lyrics",
             Operation::Embed => "embed",
         };
         let mut key =
@@ -109,7 +112,7 @@ impl GeminiClient {
                     body["model"] = json!(model);
                     "interactions".to_string()
                 }
-                Operation::Attribute | Operation::Analyze => {
+                Operation::Attribute | Operation::Analyze | Operation::Lyrics => {
                     format!("models/{model}:generateContent")
                 }
                 Operation::Embed => format!("models/{model}:batchEmbedContents"),
@@ -177,6 +180,19 @@ impl GeminiClient {
         mime_type: &str,
         opts: &TranscribeOptions,
     ) -> Result<(String, String)> {
+        let (response, model) = self.transcribe_audio(audio_bytes, mime_type, opts).await?;
+        let text = extract_interaction_text(&response).with_context(|| {
+            format!("Malformed or incomplete Gemini transcription response ({model})")
+        })?;
+        Ok((text, model))
+    }
+
+    async fn transcribe_audio(
+        &self,
+        audio_bytes: &[u8],
+        mime_type: &str,
+        opts: &TranscribeOptions,
+    ) -> Result<(Value, String)> {
         let mut tcfg = json!({ "mode": transcription_mode_object(&opts.mode) });
         if !opts.custom_vocabulary.is_empty() {
             tcfg["custom_vocabulary"] =
@@ -191,7 +207,7 @@ impl GeminiClient {
             "generation_config": { "transcription_config": tcfg },
             "input": [{
                 "type": "audio",
-                "mime_type": mime_type,
+                "mime_type": gemini_audio_mime(mime_type),
                 "data": base64::engine::general_purpose::STANDARD.encode(audio_bytes),
             }]
         });
@@ -203,10 +219,35 @@ impl GeminiClient {
             }
         }
         let (response, model) = self.post(Operation::Transcribe, &models, body).await?;
-        let text = extract_interaction_text(&response).with_context(|| {
-            format!("Malformed or incomplete Gemini transcription response ({model})")
-        })?;
-        Ok((text, model.to_string()))
+        Ok((response, model.to_string()))
+    }
+
+    pub(crate) async fn lyric_words(&self, audio: &[u8], mime: &str) -> Result<Vec<Word>> {
+        let opts = TranscribeOptions {
+            fallback_model: None,
+            ..Default::default()
+        };
+        let (response, _) = self.transcribe_audio(audio, mime, &opts).await?;
+        extract_words(&response)
+            .context("No usable word timestamps from gemini-transcribe-1. Try --format md.")
+    }
+
+    pub(crate) async fn song_lyrics(
+        &self,
+        audio: &[u8],
+        mime: &str,
+        model: &str,
+    ) -> Result<(Lyrics, String)> {
+        let mut body = audio_request(audio, mime, LYRICS_PROMPT)?;
+        body["generationConfig"] = json!({"responseMimeType": "application/json"});
+        let mut models = vec![(model, 2)];
+        if model != "gemini-3.5-flash" {
+            models.push(("gemini-3.5-flash", 2));
+        }
+        let (response, used) = self.post(Operation::Lyrics, &models, body).await?;
+        let text = generated_text(&response).context("Missing Gemini lyrics")?;
+        let song = Lyrics::parse(&text).with_context(|| format!("Invalid lyrics from {used}"))?;
+        Ok((song, used.to_owned()))
     }
 
     pub async fn attribute_speakers(
@@ -255,26 +296,7 @@ impl GeminiClient {
         question: &str,
         model: &str,
     ) -> Result<String> {
-        ensure!(
-            !audio_bytes.is_empty(),
-            "Audio analysis requires a nonempty audio file"
-        );
-        ensure!(
-            audio_bytes.len() as u64 <= MAX_INLINE_BYTES,
-            "Audio analysis supports at most {} MiB per request. Trim or compress the audio first.",
-            MAX_INLINE_BYTES / (1024 * 1024)
-        );
-        let body = json!({
-            "contents": [{
-                "parts": [
-                    {"text": question},
-                    {"inline_data": {
-                        "mime_type": mime_type,
-                        "data": base64::engine::general_purpose::STANDARD.encode(audio_bytes),
-                    }}
-                ]
-            }]
-        });
+        let body = audio_request(audio_bytes, mime_type, question)?;
         let mut models = vec![(model, 2)];
         for fallback in ["gemini-3.5-flash", "gemini-2.5-flash"] {
             if fallback != model {
@@ -308,6 +330,29 @@ impl GeminiClient {
         }
         Ok(all)
     }
+}
+
+fn gemini_audio_mime(mime: &str) -> &str {
+    match mime {
+        "audio/mp4" | "audio/x-m4a" => "audio/m4a",
+        other => other,
+    }
+}
+
+fn audio_request(audio: &[u8], mime: &str, question: &str) -> Result<Value> {
+    ensure!(
+        !audio.is_empty(),
+        "Audio analysis requires a nonempty audio file"
+    );
+    ensure!(
+        audio.len() as u64 <= MAX_INLINE_BYTES,
+        "Audio analysis supports at most {} MiB per request. Trim or compress the audio first.",
+        MAX_INLINE_BYTES / (1024 * 1024)
+    );
+    Ok(json!({"contents": [{"parts": [
+        {"text": question},
+        {"inline_data": {"mime_type": gemini_audio_mime(mime), "data": base64::engine::general_purpose::STANDARD.encode(audio)}}
+    ]}]}))
 }
 
 fn generated_text(response: &Value) -> Option<String> {
@@ -506,7 +551,7 @@ fn append_output_items(items: &[Value], lines: &mut Vec<String>) -> Option<bool>
     Some(saw_output)
 }
 
-fn extract_interaction_text(v: &Value) -> Option<String> {
+fn check_interaction(v: &Value) -> Option<()> {
     if v.get("error").is_some_and(|e| !e.is_null()) {
         return None;
     }
@@ -516,6 +561,53 @@ fn extract_interaction_text(v: &Value) -> Option<String> {
         }
     }
 
+    Some(())
+}
+
+fn extract_words(v: &Value) -> Option<Vec<Word>> {
+    check_interaction(v)?;
+    let mut words = Vec::new();
+    let steps = v["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|step| is_model_output(step))
+        .flat_map(|step| step["content"].as_array().into_iter().flatten());
+    // Newer and legacy envelopes can contain the same output. Use one only.
+    for items in [
+        steps.collect::<Vec<_>>(),
+        v["outputs"].as_array().into_iter().flatten().collect(),
+    ] {
+        for item in items.into_iter().filter(|item| is_model_output(item)) {
+            for ann in item["annotations"].as_array().into_iter().flatten() {
+                let text = ann["text"].as_str()?.trim();
+                if !text.chars().any(char::is_alphanumeric)
+                    || ann.get("start_offset").is_none()
+                    || ann.get("end_offset").is_none()
+                {
+                    continue;
+                }
+                let start_ms = offset_ms(ann.get("start_offset"), 0)?;
+                let end_ms = offset_ms(ann.get("end_offset"), 0)?;
+                if end_ms > start_ms {
+                    words.push(Word {
+                        text: text.to_owned(),
+                        start_ms,
+                        end_ms,
+                    });
+                }
+            }
+        }
+        if !words.is_empty() {
+            words.sort_by_key(|word| word.start_ms);
+            return Some(words);
+        }
+    }
+    None
+}
+
+fn extract_interaction_text(v: &Value) -> Option<String> {
+    check_interaction(v)?;
     // Only an explicitly empty output in a recognized response can mean
     // silence. Unknown schemas and failed interactions must remain errors.
     let mut saw_output = false;
@@ -665,6 +757,195 @@ mod tests {
 
     fn generation(text: &str) -> Value {
         json!({"candidates":[{"content":{"parts":[{"text": text}]}}]})
+    }
+
+    #[tokio::test]
+    async fn m4a_uploads_use_gemini_mime_for_every_audio_request() {
+        let mime = crate::media::detect_mime(std::path::Path::new("song.m4a"));
+        assert_eq!(mime, "audio/mp4");
+        let song = json!({"bpm":"92","key":"C","mood":"Light","sections":[{"label":"Verse 1","lines":["Hi"]}]});
+        let words = json!({"outputs":[{"annotations":[
+            {"text":"hi","start_offset":"0s","end_offset":"0.5s"}
+        ]}]});
+        let (client, calls) = fixtures(vec![
+            (200, words.clone()),
+            (200, words),
+            (200, generation(&song.to_string())),
+            (200, generation("Quiet.")),
+        ])
+        .await;
+        client
+            .transcribe_bytes(b"sample", mime, &TranscribeOptions::default())
+            .await
+            .unwrap();
+        client.lyric_words(b"sample", mime).await.unwrap();
+        client.song_lyrics(b"sample", mime, "custom").await.unwrap();
+        client
+            .analyze_audio(b"sample", mime, "Mood?", "custom")
+            .await
+            .unwrap();
+        let calls = calls.await.unwrap();
+        for (_, body) in &calls[..2] {
+            assert_eq!(body["input"][0]["mime_type"], "audio/m4a");
+        }
+        for (_, body) in &calls[2..] {
+            assert_eq!(
+                body["contents"][0]["parts"][1]["inline_data"]["mime_type"],
+                "audio/m4a"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lyrics_pipeline_syncs_audio_and_exports_a_128k_mp3() {
+        use crate::lyrics::{transcribe_lyrics, LyricsFormat};
+        use std::process::Command;
+
+        if ["ffmpeg", "ffprobe"]
+            .iter()
+            .any(|tool| Command::new(tool).arg("-version").output().is_err())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Song.mp3");
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=2:sample_rate=8000",
+                "-b:a",
+                "64k"
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        let song = json!({"bpm":"92","key":"C","mood":"Light","sections":[{"label":"Verse 1","lines":["Hi","Again"]}]});
+        let words = json!({"outputs":[{"annotations":[
+            {"text":"hi","start_offset":"0.120s","end_offset":"0.540s"},
+            {"text":"again","start_offset":"0.940s","end_offset":"1.5s"}
+        ]}]});
+        let (client, calls) = fixtures(vec![
+            (200, generation(&song.to_string())),
+            (200, generation(&song.to_string())),
+            (200, words),
+        ])
+        .await;
+        let input = source.to_str().unwrap();
+        let md = transcribe_lyrics(&client, input, LyricsFormat::Md, "custom", None, |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(md.default_filename, "Song Lyrics.md");
+        assert!(md.rendered.contains("[Verse 1]\n\nHi  \nAgain"));
+        assert_eq!(md.models, ["custom"]);
+        let (failed, failed_calls) = fixtures(vec![(200, generation("{}"))]).await;
+        assert!(transcribe_lyrics(
+            &failed,
+            input,
+            LyricsFormat::Md,
+            "custom",
+            Some(dir.path()),
+            |_, _| {}
+        )
+        .await
+        .is_err());
+        assert_eq!(failed_calls.await.unwrap().len(), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let prior = dir.path().join("Song Audio.mp3");
+        std::fs::write(&prior, b"keep").unwrap();
+        let lrc = transcribe_lyrics(
+            &client,
+            input,
+            LyricsFormat::Lrc,
+            crate::lyrics::DEFAULT_MODEL,
+            Some(dir.path()),
+            |done, total| assert_eq!((done, total), (1, 1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lrc.default_filename, "Song.lrc");
+        assert_eq!(lrc.rendered, "[00:00.12] Hi\n[00:00.94] Again\n");
+        assert_eq!(lrc.models, ["gemini-4-hydrogen", "gemini-transcribe-1"]);
+        let saved = lrc.audio_path.unwrap();
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=bit_rate",
+                "-of",
+                "json",
+            ])
+            .arg(&saved)
+            .output()
+            .unwrap();
+        let probe: Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert_eq!(probe["streams"][0]["bit_rate"], "128000");
+        assert_eq!(std::fs::read(prior).unwrap(), b"keep");
+        assert_eq!(saved, dir.path().join("Song Audio (2).mp3"));
+        let calls = calls.await.unwrap();
+        assert_eq!(calls[0].0, "/models/custom:generateContent");
+        assert_eq!(calls[1].0, "/models/gemini-4-hydrogen:generateContent");
+        assert_eq!(calls[2].0, "/interactions");
+    }
+
+    #[tokio::test]
+    async fn lyrics_use_flash_fallback_and_unmerged_word_offsets() {
+        let song = json!({"bpm":"92","key":"C","mood":"Light","sections":[{"label":"Verse 1","lines":["hi","again"]}]});
+        let words = json!({"status":"completed","steps":[
+            {"type":"user_input", "content":[{"annotations":[{"text":"ignore","start_offset":"0s","end_offset":"1s"}]}]},
+            {"type":"model_output","content":[{"annotations":[
+                {"text":"hi","start_offset":"1.000s","end_offset":"1.070s"},
+                {"text":"!"},
+                {"text":"again","start_offset":"1.245s","end_offset":"1.500s"}
+            ]}]}
+        ]});
+        let (client, calls) = fixtures(vec![
+            (404, json!({"error":"unavailable"})),
+            (200, generation(&song.to_string())),
+            (200, words),
+        ])
+        .await;
+        let (_, model) = client
+            .song_lyrics(b"sample", "audio/wav", crate::lyrics::DEFAULT_MODEL)
+            .await
+            .unwrap();
+        assert_eq!(model, "gemini-3.5-flash");
+        let words = client.lyric_words(b"sample", "audio/wav").await.unwrap();
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].end_ms, 1070);
+        assert_eq!(words[1].start_ms, 1245);
+        let calls = calls.await.unwrap();
+        assert_eq!(calls[0].0, "/models/gemini-4-hydrogen:generateContent");
+        assert_eq!(calls[1].0, "/models/gemini-3.5-flash:generateContent");
+        assert_eq!(
+            calls[1].1["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert_eq!(calls[2].0, "/interactions");
+        assert_eq!(calls[2].1["model"], "gemini-transcribe-1");
+        assert_eq!(
+            calls[2].1["generation_config"]["transcription_config"]["mode"]
+                ["timestamp_granularities"],
+            json!(["word"])
+        );
+    }
+
+    #[test]
+    fn lyric_alignment_never_substitutes_plain_text_or_failed_annotations() {
+        let mut v = json!({"outputs":[{"text":"plain", "annotations":[{"text":"word","start_offset":"0s","end_offset":"0.221s"}]}]});
+        assert_eq!(extract_words(&v).unwrap()[0].end_ms, 221);
+        v["status"] = json!("failed");
+        assert!(extract_words(&v).is_none());
+        v["status"] = json!("completed");
+        v["outputs"][0]["annotations"][0]["start_offset"] = json!("bad");
+        assert!(extract_words(&v).is_none());
+        assert!(extract_words(&json!({"output_text":"plain text"})).is_none());
     }
 
     #[tokio::test]

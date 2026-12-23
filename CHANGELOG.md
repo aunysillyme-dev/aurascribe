@@ -2,6 +2,16 @@
 
 All notable changes to AuraScribe are documented in this file.
 
+## [0.1.8] - 2026-12-23
+
+### Added
+- Use [AuraScribe in the browser](https://aurascribe.aunysillyme.dev) for named transcripts, lyrics, search and audio Q&A.
+- Run `aurascribe lyrics` or call `transcribe_lyrics` to get structured Markdown, a synced LRC file or SRT subtitles. Timed lyrics use word annotations from `gemini-transcribe-1`.
+- Select `command: lyrics` in the GitHub Action or request lyrics through any of the four agent plugins.
+
+### Fixed
+- Send M4A recordings to Gemini with the `audio/m4a` media type for transcription, lyrics and audio analysis.
+
 ## [0.1.7] - 2026-12-23
 
 ### Added

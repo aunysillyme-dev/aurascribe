@@ -31,10 +31,37 @@ Call `transcribe_media` with a local audio or video path, a direct audio link or
 - `speakers` and `vocab` accept arrays of strings. Speaker names take priority within the 1,000-term vocabulary. Supply BCP-47 language hints in `language_codes`.
 - `concurrency` controls how many chunks run in parallel, from 1 to 6. The default is 3.
 - `out` accepts a file, an existing directory or a new directory ending in `/`. Missing parents are created. Omit it for `<Title> Transcript.<ext>` in the server's working directory. An explicit filename allows replacement. Automatic names use a numbered suffix to preserve existing files. If the default directory is unwritable, the response includes the transcript inline with a warning. Use `-` for an inline transcript only.
-- `save_audio` accepts a file path, existing directory, `true` or an empty string for the default MP3 filename. Omit it or use `false` to skip audio export.
+- `save_audio` accepts a file path, existing directory, `true` or an empty string for the default MP3 filename. Omit it or use `false` to skip audio export. Automatic names preserve previous exports with numbered suffixes. An explicit file path allows replacement.
 - Set `index_db` for a searchable SQLite index. `embed_dim` defaults to 768 and accepts values from 1 to 1536. Use the same dimension throughout an index.
 
 The default `response_format` is `concise`. The JSON summary reports absolute output and audio paths, word and chunk counts, actual models, index status, warnings and a preview. Request `detailed` for the complete text followed by metadata. Inline output and late file errors also return the full transcript. Incomplete jobs report `isError` and one-based `failed_parts`. Keep the partial transcript and retry missing material. Partial jobs skip indexing.
+
+## Transcribe lyrics
+
+Call `transcribe_lyrics` with the same local file or URL types as `transcribe_media`. This request writes `Lantern.lrc` and returns its full contents:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "transcribe_lyrics",
+    "arguments": {
+      "input": "Lantern.wav",
+      "format": "lrc",
+      "response_format": "detailed"
+    }
+  }
+}
+```
+
+- `format` defaults to `md` for `<Title> Lyrics.md`, with BPM, key, mood, section labels such as `[Verse 1]` and `[Chorus]`, and backing vocals in parentheses. Choose `lrc` for `<Title>.lrc` or `srt` for `<Title> Lyrics.srt`.
+- `model` defaults to `gemini-4-hydrogen` with automatic `gemini-3.5-flash` fallback when unavailable. Each synced format adds a `gemini-transcribe-1` request per sung part. The first and last matching words set each line's timing. If any line lacks a match, request `md` instead.
+- Use `out` for an explicit file, directory or `-` for inline output. The same automatic naming and overwrite rules apply as for speech. `save_audio` accepts `true` for `<Title> Audio.mp3` at 128 kbps, a file path, an existing directory or `false` (default).
+- The default `response_format` is `concise`: a JSON summary with title, line count, BPM, key, mood, models, paths, warnings and a preview. `detailed` or `out: "-"` returns the complete lyrics followed by the summary.
+
+For a browser workflow, open [AuraScribe](https://aurascribe.aunysillyme.dev).
 
 ## Analyze audio
 

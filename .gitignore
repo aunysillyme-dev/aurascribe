@@ -1,4 +1,7 @@
 /target
+/web/dist/
+/web/public/wasm/
+node_modules/
 **/*.rs.bk
 *.db
 *.db-shm

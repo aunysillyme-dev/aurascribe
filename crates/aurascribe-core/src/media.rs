@@ -7,7 +7,7 @@ use tempfile::{NamedTempFile, TempPath};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(crate) const MAX_INLINE_BYTES: u64 = 12 * 1024 * 1024;
-const CHUNK_SECS: u64 = 840;
+pub(crate) const CHUNK_SECS: u64 = 840;
 // Bound both direct responses and yt-dlp output, even without a Content-Length.
 const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -606,6 +606,74 @@ pub fn prepare_chunks(input: &Path, work_dir: &Path) -> Result<Vec<(PathBuf, Str
 }
 
 pub fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
+    encode_mp3(source_path, dest_path, true)?.persist(dest_path)?;
+    Ok(())
+}
+
+pub(crate) struct PreparedMp3 {
+    temp: TempPath,
+    dest: PathBuf,
+    automatic: bool,
+}
+
+impl PreparedMp3 {
+    pub(crate) fn new(
+        source: &Path,
+        requested: &Path,
+        name: &str,
+        allow_copy: bool,
+    ) -> Result<Self> {
+        let automatic = requested.as_os_str().is_empty() || requested.is_dir();
+        let dest = if automatic {
+            requested.join(name)
+        } else {
+            requested.to_owned()
+        };
+        let temp = encode_mp3(source, &dest, allow_copy)?;
+        Ok(Self {
+            temp,
+            dest,
+            automatic,
+        })
+    }
+
+    pub(crate) fn persist(self) -> Result<PathBuf> {
+        let Self {
+            mut temp,
+            dest,
+            automatic,
+        } = self;
+        if !automatic {
+            temp.persist(&dest)
+                .with_context(|| format!("Failed to save MP3 to {}", dest.display()))?;
+            return Ok(dest);
+        }
+        let stem = dest
+            .file_stem()
+            .context("Missing MP3 filename")?
+            .to_string_lossy();
+        for n in 1..=10_000 {
+            let path = if n == 1 {
+                dest.clone()
+            } else {
+                dest.with_file_name(format!("{stem} ({n}).mp3"))
+            };
+            match temp.persist_noclobber(&path) {
+                Ok(()) => return Ok(path),
+                Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    temp = err.path
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("Failed to save MP3 to {}", path.display()))
+                }
+            }
+        }
+        bail!("No unused MP3 filename. Choose an explicit --save-audio path.")
+    }
+}
+
+fn encode_mp3(source_path: &Path, dest_path: &Path, allow_copy: bool) -> Result<TempPath> {
     check_local(source_path)?;
     let source = source_path.canonicalize()?;
     ensure!(
@@ -621,7 +689,9 @@ pub fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
     std::fs::create_dir_all(parent)?;
     // A unique sibling avoids clobbering another user's .part file on failure.
     let temp_path = NamedTempFile::new_in(parent)?.into_temp_path();
-    if extension(source_path) == "mp3" && probe_media(source_path)?.matches_extension != Some(false)
+    if allow_copy
+        && extension(source_path) == "mp3"
+        && probe_media(source_path)?.matches_extension != Some(false)
     {
         std::fs::copy(source_path, &temp_path)
             .with_context(|| format!("Failed to copy MP3 audio to {}", dest_path.display()))?;
@@ -635,6 +705,8 @@ pub fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
                 "-vn",
                 "-c:a",
                 "libmp3lame",
+                "-ar",
+                "44100",
                 "-b:a",
                 "128k",
                 "-f",
@@ -648,10 +720,7 @@ pub fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
             "ffmpeg failed to export MP3 audio ({status})"
         );
     }
-    temp_path
-        .persist(dest_path)
-        .with_context(|| format!("Failed to move MP3 audio to {}", dest_path.display()))?;
-    Ok(())
+    Ok(temp_path)
 }
 
 #[cfg(test)]
@@ -873,6 +942,33 @@ mod tests {
         let err = export_audio_mp3(&src, &alias);
         assert!(err.is_err(), "expected refusal for aliased input path");
         assert_eq!(std::fs::read(&src).unwrap(), original);
+    }
+
+    #[test]
+    fn automatic_audio_names_are_reserved_only_at_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Song.mp3");
+        std::fs::write(&source, b"audio").unwrap();
+        let name = "Song Audio.mp3";
+        let prepare = || PreparedMp3::new(&source, dir.path(), name, true).unwrap();
+        let first = prepare();
+        let second = prepare();
+        let prior = dir.path().join(name);
+        std::fs::write(&prior, b"keep").unwrap();
+        assert_eq!(
+            first.persist().unwrap(),
+            dir.path().join("Song Audio (2).mp3")
+        );
+        assert_eq!(
+            second.persist().unwrap(),
+            dir.path().join("Song Audio (3).mp3")
+        );
+        assert_eq!(std::fs::read(&prior).unwrap(), b"keep");
+        PreparedMp3::new(&source, &prior, name, true)
+            .unwrap()
+            .persist()
+            .unwrap();
+        assert_eq!(std::fs::read(&prior).unwrap(), b"audio");
     }
 
     #[test]

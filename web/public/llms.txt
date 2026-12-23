@@ -1,0 +1,12 @@
+# AuraScribe
+
+> Use AuraScribe to transcribe audio and video with Gemini, search by speaker or sync lyrics to a song. Work in your browser, terminal or MCP client.
+
+AuraScribe is an open-source transcription tool by [Auny](https://aunysillyme.dev/). The browser app supports named speaker transcripts, synced lyrics, transcript search and questions about audio. It extracts audio from video locally and sends Gemini requests directly to Google with your own API key.
+
+## Links
+
+- [Browser app](https://aurascribe.aunysillyme.dev/): Choose local audio or video and run a task.
+- [Source and CLI examples](https://github.com/aunysillyme-dev/aurascribe): Run the Rust CLI or connect an MCP client.
+- [Installation](https://github.com/aunysillyme-dev/aurascribe/blob/main/docs/install.md): Configure Gemini and command-line media processing.
+- [MCP reference](https://github.com/aunysillyme-dev/aurascribe/blob/main/docs/mcp.md): Transcribe, analyze and search from an MCP client.

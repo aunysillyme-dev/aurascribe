@@ -32,7 +32,7 @@ pub(crate) fn milliseconds(timestamp: &str) -> Option<u64> {
         .checked_add(ms)
 }
 
-fn stamp(ms: u64, separator: char) -> String {
+pub(crate) fn stamp(ms: u64, separator: char) -> String {
     format!(
         "{:02}:{:02}:{:02}{separator}{:03}",
         ms / 3_600_000,
