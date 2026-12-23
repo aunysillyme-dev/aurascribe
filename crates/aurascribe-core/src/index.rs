@@ -66,13 +66,13 @@ impl TranscriptIndex {
 
     /// An index containing only text does not need an embedding request.
     pub fn embedding_dim(&self) -> Result<Option<usize>> {
-        let (min, max): (Option<usize>, Option<usize>) = self.conn.query_row(
+        let (min, max): (Option<i64>, Option<i64>) = self.conn.query_row(
             "SELECT min(embedding_dim), max(embedding_dim) FROM chunks WHERE embedding IS NOT NULL",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         ensure!(min == max, "Mixed embedding dimensions in index. Rebuild with one --embed-dim or use keyword search without an API key.");
-        Ok(min)
+        Ok(min.map(usize::try_from).transpose()?)
     }
 
     pub fn insert_document(
@@ -90,7 +90,7 @@ impl TranscriptIndex {
                 ensure!(vectors.iter().all(|v| v.is_empty() || v.len() == dim), "Inconsistent embedding dimensions");
                 let incompatible: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM chunks WHERE embedding_dim != ?1)",
-                    [dim],
+                    [i64::try_from(dim)?],
                     |row| row.get(0),
                 )?;
                 ensure!(!incompatible, "Embedding dimension {dim} does not match the index");
