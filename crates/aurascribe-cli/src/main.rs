@@ -182,7 +182,13 @@ async fn search(
     let qvec = if key.trim().is_empty() {
         None
     } else if let Some(dim) = idx.embedding_dim()? {
-        let client = gemini(key)?;
+        let client = match gemini(key) {
+            Ok(client) => client,
+            Err(err) => {
+                eprintln!("Warning: semantic search unavailable. Using keyword search. {err:#}");
+                return idx.hybrid_search(query, None, speaker, top_k);
+            }
+        };
         match client.embed_texts(&[query.to_string()], dim).await {
             Ok(mut vecs) if vecs.len() == 1 && vecs[0].len() == dim => vecs.pop(),
             Ok(_) => anyhow::bail!("Expected one {dim}-dimensional query embedding"),
@@ -265,7 +271,20 @@ impl Output {
     fn path(&self, default_filename: &str) -> Option<PathBuf> {
         match self {
             Self::Inline => None,
-            Self::Directory(dir) => Some(dir.join(default_filename)),
+            Self::Directory(dir) => {
+                let file = dir.join(default_filename);
+                if !file.exists() {
+                    return Some(file);
+                }
+                let (stem, ext) = default_filename
+                    .rsplit_once('.')
+                    .unwrap_or((default_filename, "txt"));
+                // Retain prior exports on reruns. persist_noclobber still handles concurrent calls.
+                (2..=10_000)
+                    .map(|n| dir.join(format!("{stem} ({n}).{ext}")))
+                    .find(|candidate| !candidate.exists())
+                    .or(Some(file))
+            }
             Self::File(file) => Some(file.clone()),
         }
     }
@@ -280,6 +299,11 @@ fn write_transcript(path: &Path, text: &str, automatic: bool) -> Result<()> {
     let mut tmp =
         tempfile::NamedTempFile::new_in(path.parent().context("Invalid transcript path")?)?;
     tmp.write_all(text.as_bytes())?;
+    if !automatic {
+        if let Ok(existing) = std::fs::metadata(path) {
+            tmp.as_file().set_permissions(existing.permissions())?;
+        }
+    }
     if automatic {
         tmp.persist_noclobber(path).with_context(|| {
             format!(
@@ -581,6 +605,10 @@ mod tests {
         let path = dir.path("Transcript.md").unwrap();
         assert_eq!(path, tmp.path().join("nested/Transcript.md"));
         write_transcript(&path, "first", dir.automatic()).unwrap();
+        assert_eq!(
+            dir.path("Transcript.md").unwrap(),
+            tmp.path().join("nested/Transcript (2).md")
+        );
         assert!(write_transcript(&path, "replace", dir.automatic()).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
         assert!(Output::prepare(Some(path.join("child.md")), &cfg).is_err());

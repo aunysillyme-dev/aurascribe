@@ -67,6 +67,10 @@ pub async fn run_transcription_pipeline_with_progress(
         (1..=6).contains(&cfg.concurrency),
         "Concurrency must be between 1 and 6"
     );
+    ensure!(
+        cfg.mode != "smart" || !matches!(cfg.format, OutputFormat::Srt | OutputFormat::Vtt),
+        "Captions require word timestamps. Use --mode verbatim with SRT or WebVTT."
+    );
     let mut warnings = Vec::new();
     let tmp = TempDir::new()?;
     let resolved = resolve_input(&cfg.input, tmp.path()).await?;

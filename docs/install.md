@@ -14,7 +14,7 @@ aurascribe --version
 
 Add the export line to your shell profile for future sessions. Set `AURASCRIBE_INSTALL_DIR` before running the installer to change the destination and put that directory on your PATH. Set `AURASCRIBE_VERSION` to a tag such as `v0.1.7` to pin a release. The default is the latest release. On musl Linux or a platform without a prebuilt download, the script tries a source build with Cargo. Older glibc distributions may also need a source build.
 
-## Build from source with Rust 1.88 or newer
+## Build from source with Rust 1.89 or newer
 
 ```bash
 git clone https://github.com/aunysillyme-dev/aurascribe.git

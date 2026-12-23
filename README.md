@@ -18,7 +18,7 @@ Use AuraScribe to transcribe audio and video with Gemini, then search the transc
 
 [Project and documentation](https://aunysillyme.dev/projects/aurascribe/) · [Install](docs/install.md) · [Caption formats](docs/formats.md)
 
-Set `GEMINI_API_KEY` in your environment and install FFmpeg for video and long recordings. With Node.js 18 or newer, try:
+Set `GEMINI_API_KEY` in your environment and install FFmpeg with ffprobe for duration checks and audio extraction. With Node.js 18 or newer, try:
 
 ```bash
 npx aurascribe --help

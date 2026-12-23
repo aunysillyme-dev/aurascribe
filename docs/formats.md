@@ -7,7 +7,7 @@
 - **Direct links.** Use the HTTP or HTTPS address of the media itself. For podcasts, copy the episode's audio enclosure URL from the feed. A feed address or a private sharing page is not a media URL.
 - **Platform links.** Use one recording at a time on supported sites such as YouTube, Loom and Vimeo. Install `yt-dlp` and FFmpeg. A video URL that includes a playlist still selects one item.
 
-Install `ffmpeg` and `ffprobe` together for duration checks and splitting. Long recordings and large files are divided into parts of up to 14 minutes. Each part is transcribed independently. A part without speech can be empty.
+Install `ffmpeg` and `ffprobe` together for duration checks and splitting. If the duration cannot be read, even a short recording goes through FFmpeg. Long recordings and large files are divided into parts of up to 14 minutes. Each part is transcribed independently. A part without speech can be empty.
 
 ## Guide the transcription
 
@@ -35,7 +35,7 @@ aurascribe transcribe interview.mp4 --format vtt --out interview.vtt
 aurascribe transcribe lecture.wav --format srt --out lecture.srt
 ```
 
-Use `--timestamps` to show times in Markdown or plain text. Captions always include times. They keep the model's timed spans before paragraph grouping. When a span is too long or timing is missing, the renderer estimates cue boundaries. Review these against the recording before publishing.
+Use `--timestamps` to show times in Markdown or plain text. Use the default verbatim mode for captions. Smart mode omits the word timings that captions require. They keep the model's timed spans before paragraph grouping. When a span is too long or timing is missing, the renderer estimates cue boundaries. Review these against the recording before publishing.
 
 Diarization labels restart in each part. For instance, `Speaker 1 (Part 2)` could be a different person from `Speaker 1 (Part 1)`. Only names matched confidently to the supplied roster carry across parts. Likely and unconfirmed assignments keep their part numbers. Review names against the recording.
 

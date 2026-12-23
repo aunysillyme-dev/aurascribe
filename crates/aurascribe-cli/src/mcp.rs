@@ -255,8 +255,19 @@ async fn dispatch_tool(
                     _ => args["save_audio"].as_str().map(PathBuf::from),
                 },
             };
-            let destination = Output::prepare(args["out"].as_str().map(PathBuf::from), &cfg)?;
+            let requested = args["out"].as_str().filter(|s| !s.is_empty());
+            let (destination, warning) = match Output::prepare(requested.map(PathBuf::from), &cfg) {
+                Ok(dest) => (dest, None),
+                Err(err) if requested.is_none() => (
+                    Output::Inline,
+                    Some(format!(
+                    "Cannot use the default output folder: {err:#}. Returning transcript inline."
+                )),
+                ),
+                Err(err) => return Err(err),
+            };
             let mut res = run_transcription_pipeline_with_progress(&client, &cfg, report).await?;
+            res.warnings.extend(warning);
             let mut out = destination.path(&res.default_filename);
             if let Some(path) = &out {
                 if let Err(err) = write_transcript(path, &res.rendered, destination.automatic()) {

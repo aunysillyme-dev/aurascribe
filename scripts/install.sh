@@ -44,7 +44,7 @@ if [[ -n "$target" ]] && curl -fsSL --retry 2 "$BASE/$file" -o "$tmp/$file"; the
   "$tmp/aurascribe" --version || { echo "Build from source with cargo install --locked --git https://github.com/$REPO aurascribe-cli" >&2; exit 1; }
   install -m 755 "$tmp/aurascribe" "$INSTALL_DIR/aurascribe"
 else
-  echo "No prebuilt download for $platform ($VERSION). Source builds require Rust 1.88 or newer." >&2
+  echo "No prebuilt download for $platform ($VERSION). Source builds require Rust 1.89 or newer." >&2
   args=(install --locked --root "$tmp/build" --git "https://github.com/$REPO")
   if [[ "$VERSION" != latest ]]; then args+=(--tag "v${VERSION#v}"); fi
   command -v cargo >/dev/null || { echo "Install Cargo or visit https://github.com/$REPO/releases" >&2; exit 1; }

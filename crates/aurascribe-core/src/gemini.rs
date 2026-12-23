@@ -443,7 +443,10 @@ fn append_word_turns(annotations: &[Value], lines: &mut Vec<String>) -> Option<(
         // Keep word-level boundaries for caption spans. The pipeline
         // recombines consecutive spans from a speaker for prose.
         if !words.is_empty()
-            && (speaker != next || words.len() >= 12 || word_start.saturating_sub(start) >= 6000)
+            && (speaker != next
+                || words.len() >= 12
+                || word_start.saturating_sub(end) >= 1000
+                || word_start.saturating_sub(start) >= 6000)
         {
             lines.push(turn(start, end, &speaker, &words));
             words.clear();
@@ -481,7 +484,17 @@ fn append_output_items(items: &[Value], lines: &mut Vec<String>) -> Option<bool>
             None => return None,
         };
         if let Some(annotations) = item.get("annotations") {
-            append_word_turns(annotations.as_array()?, lines)?;
+            if annotations
+                .as_array()
+                .and_then(|words| append_word_turns(words, lines))
+                .is_none()
+            {
+                // Drop only this item's partial spans and prefer its complete text.
+                lines.truncate(before);
+                if text.is_empty() {
+                    return None;
+                }
+            }
         }
         saw_output = true;
         // Prefer word annotations per item. A plain item may appear before
@@ -920,6 +933,17 @@ mod tests {
         assert_eq!(
             extract_interaction_text(&response).as_deref(),
             Some("First\n[00:00.000 - 00:00.000] Speaker 2: Second\nThird")
+        );
+    }
+
+    #[test]
+    fn bad_annotations_keep_the_complete_text_if_available() {
+        let response = json!({"outputs":[{"text":"All words.", "annotations":[
+            {"text":"All","speaker":"spk:0"}, {"text":"words","speaker":"spk:1"}, {}
+        ]}]});
+        assert_eq!(
+            extract_interaction_text(&response).as_deref(),
+            Some("All words.")
         );
     }
 

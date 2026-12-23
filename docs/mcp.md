@@ -30,7 +30,7 @@ Call `transcribe_media` with a local audio or video path, a direct audio link or
 - Choose `md`, `txt`, `json`, `srt` or `vtt` for `format`. Set `mode` to `verbatim` or `smart`. Use `timestamps` for timed prose.
 - `speakers` and `vocab` accept arrays of strings. Speaker names take priority within the 1,000-term vocabulary. Supply BCP-47 language hints in `language_codes`.
 - `concurrency` controls how many chunks run in parallel, from 1 to 6. The default is 3.
-- `out` accepts a file, an existing directory or a new directory ending in `/`. Missing parents are created. Omit it for `<Title> Transcript.<ext>` in the server's working directory. An explicit filename allows replacement. Automatic names preserve existing files. Use `-` for an inline transcript only.
+- `out` accepts a file, an existing directory or a new directory ending in `/`. Missing parents are created. Omit it for `<Title> Transcript.<ext>` in the server's working directory. An explicit filename allows replacement. Automatic names use a numbered suffix to preserve existing files. If the default directory is unwritable, the response includes the transcript inline with a warning. Use `-` for an inline transcript only.
 - `save_audio` accepts a file path, existing directory, `true` or an empty string for the default MP3 filename. Omit it or use `false` to skip audio export.
 - Set `index_db` for a searchable SQLite index. `embed_dim` defaults to 768 and accepts values from 1 to 1536. Use the same dimension throughout an index.
 
