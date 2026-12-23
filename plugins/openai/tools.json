@@ -1,6 +1,5 @@
 {
   "name": "aurascribe",
-  "version": "0.1.0",
   "description": "Fast audio and video transcription CLI and MCP server powered by Gemini Transcribe 1: speaker diarization, clean Markdown, hybrid search, and agent plugins.",
   "transport": {
     "type": "stdio",
@@ -10,9 +9,204 @@
     ]
   },
   "tools": [
-    "transcribe_media",
-    "analyze_audio",
-    "search_transcript_index",
-    "get_transcript_section"
+    {
+      "name": "transcribe_media",
+      "description": "Transcribe local audio/video files, YouTube/Loom/Vimeo URLs, podcast MP3 URLs, or X Spaces using Gemini Transcribe 1 with automatic 14-minute chunked speaker diarization, speaker-name attribution, consecutive-turn grouping, and optional SQLite embedding indexing.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string",
+            "description": "Local file path, YouTube/video URL, direct MP3 URL, or X Space URL",
+            "minLength": 1
+          },
+          "speakers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional speaker names for attribution and custom vocabulary"
+          },
+          "vocab": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional custom vocabulary terms (up to 1,000)"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "verbatim",
+              "smart"
+            ],
+            "default": "verbatim"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "md",
+              "txt",
+              "json",
+              "srt",
+              "vtt"
+            ],
+            "default": "md"
+          },
+          "timestamps": {
+            "type": "boolean",
+            "default": false
+          },
+          "out": {
+            "type": "string",
+            "description": "A file or directory. Omit for <Title> Transcript.<ext>, or use - for inline output."
+          },
+          "save_audio": {
+            "type": [
+              "string",
+              "boolean"
+            ],
+            "description": "MP3 output file or directory. Use true or an empty string for <Title> Audio.mp3, false to skip."
+          },
+          "index_db": {
+            "type": "string",
+            "description": "Optional SQLite index path for hybrid semantic search",
+            "minLength": 1
+          },
+          "response_format": {
+            "type": "string",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "default": "concise"
+          },
+          "language_codes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "BCP-47 language hints such as en and fr-CA"
+          },
+          "concurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 6,
+            "default": 3
+          },
+          "embed_dim": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1536,
+            "default": 768
+          }
+        },
+        "required": [
+          "input"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "analyze_audio",
+      "description": "Analyze tone, emotion, emphasis, or answer questions directly from an audio file using Gemini Audio Understanding (gemini-4-hydrogen).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string",
+            "description": "Local audio file path",
+            "minLength": 1
+          },
+          "question": {
+            "type": "string",
+            "description": "Question or analysis prompt",
+            "minLength": 1
+          },
+          "model": {
+            "type": "string",
+            "default": "gemini-4-hydrogen"
+          }
+        },
+        "required": [
+          "input",
+          "question"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "search_transcript_index",
+      "description": "Run SQLite FTS5 keyword search with optional Gemini semantic ranking at the stored embedding dimension.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "index_db": {
+            "type": "string",
+            "description": "Path to AuraScribe SQLite index",
+            "minLength": 1
+          },
+          "query": {
+            "type": "string",
+            "description": "Search query",
+            "minLength": 1
+          },
+          "speaker": {
+            "type": "string",
+            "description": "Optional speaker name filter"
+          },
+          "top_k": {
+            "type": "integer",
+            "default": 8,
+            "minimum": 1
+          },
+          "response_format": {
+            "type": "string",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "default": "concise"
+          }
+        },
+        "required": [
+          "index_db",
+          "query"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_transcript_section",
+      "description": "Retrieve sequential speaker turns from an AuraScribe SQLite index starting at a chunk index.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "index_db": {
+            "type": "string",
+            "minLength": 1
+          },
+          "document_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "start_chunk": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "default": 20,
+            "minimum": 1
+          }
+        },
+        "required": [
+          "index_db",
+          "document_id"
+        ],
+        "additionalProperties": false
+      }
+    }
   ]
 }

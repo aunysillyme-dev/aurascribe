@@ -2,6 +2,7 @@
 name = "aurascribe-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -17,4 +18,5 @@ aurascribe-core = { path = "../aurascribe-core" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true

@@ -2,6 +2,24 @@
 
 All notable changes to AuraScribe are documented in this file.
 
+## [0.1.7] - 2026-12-23
+
+### Added
+- Export WebVTT captions, pass multiple language hints with `--language` and pipe `search --json` into other tools.
+- Generate a Homebrew formula from the four release checksums.
+- Use MCP ping, progress notifications and cancellation while tools run.
+
+### Fixed
+- Keep fractional cue timing, group prose separately from captions and distinguish uncertain speaker labels across parts.
+- Check duration as well as size before splitting recordings. Select one hosted item and limit direct downloads.
+- Preserve completed speech after an optional indexing failure and report missing parts, attribution errors and embedding failures.
+- Open search indexes read-only, match embedding dimensions, index shorter passages and replace duplicate sources.
+- Check the installer and npm downloads before use and launch the Action binary that matches its pinned tag.
+
+## [0.1.6] - 2026-12-22
+
+- Published matching macOS and Linux binaries and the npm launcher. Updated the GitHub Action description for Marketplace.
+
 ## [0.1.3] - 2026-12-22
 
 ### Fixed

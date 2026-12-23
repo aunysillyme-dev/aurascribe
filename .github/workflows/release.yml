@@ -69,9 +69,10 @@ jobs:
                 fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(oldV, newV));
               }
             " "$CUR_VER" "$NEXT_VER"
+            sed -i '/^name = "aurascribe-\(cli\|core\)"$/ { n; s/^version = .*/version = "'"$NEXT_VER"'"/; }' Cargo.lock
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add package.json Cargo.toml plugins/antigravity/plugin.json plugins/claude/.claude-plugin/plugin.json
+            git add package.json Cargo.toml Cargo.lock plugins/antigravity/plugin.json plugins/claude/.claude-plugin/plugin.json
             git commit -m "chore(release): v${NEXT_VER} [skip release]"
             git tag -a "v${NEXT_VER}" -m "AuraScribe v${NEXT_VER}"
             git push origin HEAD:main
@@ -106,7 +107,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Package tarball and SHA256 checksum
         run: |
           FILE="aurascribe-${{ matrix.target }}.tar.gz"
@@ -140,8 +141,8 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Build ARM64 and x64 release binaries
         run: |
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
       - name: Package tarballs and SHA256 checksums
         run: |
           for T in aarch64-apple-darwin x86_64-apple-darwin; do

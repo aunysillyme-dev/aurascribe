@@ -4,9 +4,10 @@
   "features": {
     "ghcr.io/devcontainers/features/node:1": {
       "version": "22"
-    }
+    },
+    "ghcr.io/devcontainers/features/rust:1": {}
   },
-  "postCreateCommand": "sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg python3-pip >/dev/null && pip3 install --break-system-packages -q yt-dlp && curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash && echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.bashrc",
+  "postCreateCommand": "sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg pipx && pipx install yt-dlp && cargo install --locked --path crates/aurascribe-cli",
   "remoteEnv": {
     "PATH": "${containerEnv:PATH}:/home/vscode/.local/bin"
   }

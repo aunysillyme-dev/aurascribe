@@ -5,6 +5,7 @@
 Install: `curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash`
 
 ## Docs
+- [Project, examples and versions](https://aunysillyme.dev/projects/aurascribe/)
 - [README](https://github.com/aunysillyme-dev/aurascribe/blob/main/README.md): Overview, supported audio/video formats, commands, and common questions
 - [Install and configuration](https://github.com/aunysillyme-dev/aurascribe/blob/main/docs/install.md): Binary install, Cargo build, BYOK GEMINI_API_KEY setup, ffmpeg and yt-dlp companions
 - [Supported audio and video formats](https://github.com/aunysillyme-dev/aurascribe/blob/main/docs/formats.md): Complete list of audio/video containers, URLs, X Spaces, podcasts, and custom vocabulary options

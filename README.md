@@ -14,12 +14,14 @@
 [![Downloads](https://img.shields.io/github/downloads/aunysillyme-dev/aurascribe/total?style=flat-square&label=downloads&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://github.com/aunysillyme-dev/aurascribe/releases)
 [![Open in Codespaces](https://img.shields.io/badge/codespaces-try%20now-0E1712?style=flat-square&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://codespaces.new/aunysillyme-dev/aurascribe?quickstart=1)
 
-**A fast Rust audio and video transcription CLI, MCP server, and agent plugin powered by Gemini Transcribe 1 for speaker-diarized Markdown, custom vocabularies, and compact SQLite hybrid search.**
+Use AuraScribe to transcribe audio and video with Gemini, then search the transcript by speaker from your terminal or MCP client.
 
-**The problem:** Long audio and video recordings break speaker diarization past 15 minutes, hit upload limits, and produce cluttered transcripts full of raw `Speaker 1` labels and noisy timestamps.  
-**What you get:** One fast Rust command that automatically chunks long recordings into 14-minute segments, biases recognition with up to 1,000 custom vocabulary terms, labels real speaker names, merges consecutive turns into clean Markdown, and indexes everything into a portable SQLite hybrid search database.
+[Project and documentation](https://aunysillyme.dev/projects/aurascribe/) · [Install](docs/install.md) · [Caption formats](docs/formats.md)
+
+Set `GEMINI_API_KEY` in your environment and install FFmpeg for video and long recordings. With Node.js 18 or newer, try:
 
 ```bash
+npx aurascribe --help
 npx aurascribe transcribe interview.mp4 --speakers "Host Name,Guest Name" --out transcript.md
 ```
 
@@ -44,15 +46,15 @@ curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scr
 ## <picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/section-01-light.svg"><img alt="01 / What AuraScribe transcribes" src="docs/readme/section-01.svg" width="550" height="40"></picture>
 
 
-AuraScribe transcribes local audio, local video, podcast feeds, X Spaces, recorded meetings, and web video links across 93 languages for recordings up to 8 hours long.
+Transcribe a local file, direct media URL or supported replay. Add language hints such as `--language en,es` for a multilingual conversation.
 
 | Source type | Supported formats & platforms | How AuraScribe handles it |
 | --- | --- | --- |
-| **Audio files** | MP3, WAV, M4A, AAC, FLAC, OGG, OPUS, AIFF, WEBM | Direct inline upload under 12 MB; auto 14-minute mono chunking above 12 MB |
+| **Audio files** | MP3, WAV, M4A, AAC, FLAC, OGG, OPUS, AIFF | Files over 12 MiB or 14 minutes are split into parts |
 | **Video files** | MP4, MOV, MKV, WEBM, AVI, M4V | Extracts 16 kHz mono speech audio via `ffmpeg` and chunks automatically |
-| **YouTube & web video** | YouTube, Loom, Vimeo, Twitch VODs, X video, TikTok (1,000+ sites) | Pulls audio via `yt-dlp` when installed on your machine |
-| **X Spaces** | 13-character and 14-character X Space replay URLs | Resolves replay audio and automatically pulls the official speaker roster |
-| **Podcasts & direct URLs** | Podcast RSS MP3 enclosures, direct CDN audio/video links | Downloads audio directly into temporary storage and cleans up per chunk |
+| **YouTube & web video** | YouTube, Loom, Vimeo, Twitch VODs, X video, TikTok | Pulls audio via `yt-dlp` when installed on your machine |
+| **X Spaces** | Public replay links supported by your downloader | Use `--speakers` to supply candidate names |
+| **Podcasts & direct URLs** | Direct podcast episode URLs, direct CDN audio/video links | Downloads audio directly into temporary storage and cleans up per chunk |
 | **Meetings & voice notes** | Zoom/Meet/Teams/Riverside recordings, iPhone Voice Memos, WhatsApp/Telegram `.ogg`/`.opus` | Transcribes recorded files and downloadable links with speaker labels |
 
 See [docs/formats.md](docs/formats.md) for full format notes and vocabulary options.
@@ -87,22 +89,22 @@ AuraScribe runs with your own `GEMINI_API_KEY` and writes no telemetry. Full ins
 
 | Component | What it does for you |
 | --- | --- |
-| **Chunked Diarization Engine** | Splits recordings over 14 minutes into 16 kHz mono chunks so up-to-8-speaker diarization stays active across multi-hour files |
-| **Custom Vocabulary Biasing** | Passes speaker names and up to 1,000 domain terms into `gemini-transcribe-1` so jargon and proper nouns spell right on pass 1 |
-| **Speaker Naming & Turn Grouping** | Maps `Speaker 1..N` to real names, merges back-to-back turns from the same speaker into one block, and defaults to clean timestamp-free Markdown |
+| **Chunked Diarization Engine** | Splits long recordings into parts and labels speakers independently in each part |
+| **Custom Vocabulary Biasing** | Reserves space for speaker names first, then adds vocabulary within a combined 1,000-term limit |
+| **Speaker Naming & Turn Grouping** | Suggests names from your list, groups consecutive speech and marks uncertain matches for review |
 | **Audio Understanding (`analyze`)** | Calls `gemini-4-hydrogen` directly on audio for tone, emotion, emphasis, and targeted Q&A |
 | **Compact Hybrid Search (`search`)** | Stores speaker-labeled turns in a portable SQLite database with FTS5 + 768-dim `gemini-embedding-001` cosine search |
 | **Embedded MCP Server (`mcp`)** | Exposes 4 structured tools over stdio for Claude Code, OpenAI Codex, Hermes, and Google Antigravity |
 
 > [!TIP]
-> Want to try AuraScribe without installing anything locally? Click **Open in Codespaces** above to launch a pre-configured sandbox with `aurascribe`, `ffmpeg`, and `yt-dlp` ready in 15 seconds.
+> Choose **Open in Codespaces** and wait for the container to build AuraScribe and install FFmpeg and yt-dlp. Add `GEMINI_API_KEY` as a Codespaces secret for transcription.
 
 ```mermaid
 flowchart LR
     In["Audio / Video / URL / X Space"] --> Chunk["Auto 14m Mono Chunker"]
     Chunk --> ASR["Parallel Gemini Transcribe 1 + 1,000-term Vocab"]
     ASR --> Attr["Speaker Attribution + Turn Grouping"]
-    Attr --> MD["Clean Markdown / SRT / JSON"]
+    Attr --> MD["Markdown / SRT / WebVTT / JSON"]
     Attr --> DB["SQLite FTS5 + 768d Embeddings"]
     DB --> MCP["Embedded stdio MCP Server"]
 ```
@@ -127,9 +129,9 @@ flowchart LR
   ```bash
   aurascribe analyze pitch.wav "Where did the speaker hesitate or emphasize pricing?"
   ```
-- **Search hours of transcripts in milliseconds (`aurascribe search`):**
+- **Search a transcript index (`aurascribe search`):**
   ```bash
-  aurascribe search archive.db "launch timeline" --speaker "Alex" --top-k 6
+  aurascribe search archive.db "launch timeline" --speaker "Alex" --top-k 6 --json
   ```
 - **Start the stdio MCP server (`aurascribe mcp`):**
   ```bash
@@ -147,16 +149,14 @@ flowchart LR
 AuraScribe ships thin plugin packages for four AI agent ecosystems, all powered by the same `aurascribe` binary:
 
 <details>
-<summary><strong>1-click copy: Claude Code / OpenAI Codex / Antigravity MCP config</strong></summary>
+<summary><strong>MCP configuration for clients that read mcpServers</strong></summary>
+
+Install the binary first, then start the client with `GEMINI_API_KEY` available in its environment.
 
 ```json
 {
   "mcpServers": {
-    "aurascribe": {
-      "command": "aurascribe",
-      "args": ["mcp"],
-      "env": { "GEMINI_API_KEY": "${GEMINI_API_KEY}" }
-    }
+    "aurascribe": { "command": "aurascribe", "args": ["mcp"] }
   }
 }
 ```
@@ -164,12 +164,16 @@ AuraScribe ships thin plugin packages for four AI agent ecosystems, all powered 
 </details>
 
 <details>
-<summary><strong>1-click copy: GitHub Actions workflow (auto-transcribe in CI)</strong></summary>
+<summary><strong>GitHub Actions steps for Ubuntu runners</strong></summary>
+
+For hosted media, install `yt-dlp` before the transcription step. This example reads a local file from the checkout.
 
 ```yaml
-- uses: aunysillyme-dev/aurascribe@v0.1.6
+- uses: actions/checkout@v7
+- run: sudo apt-get update && sudo apt-get install -y ffmpeg
+- uses: aunysillyme-dev/aurascribe@v0.1.7
   with:
-    input: "https://x.com/i/spaces/SPACE_ID"
+    input: "interview.mp4"
     speakers: "Host Name,Guest Name"
     out: "transcript.md"
     gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
@@ -184,7 +188,7 @@ AuraScribe ships thin plugin packages for four AI agent ecosystems, all powered 
 | **OpenAI (Codex & Agents)** | [`plugins/openai/`](plugins/openai/) | `SKILL.md`, `mcp.json`, and JSON tool schemas (`tools.json`) |
 | **Hermes Agent** | [`plugins/hermes/`](plugins/hermes/) | `SKILL.md` and `mcp.json` stdio configuration |
 
-See [docs/mcp.md](docs/mcp.md) for tool schemas and `concise` vs `detailed` response formats.
+With a local checkout, start Claude Code with `claude --plugin-dir ./plugins/claude`. For the other clients, use the matching plugin directory and register `aurascribe mcp` as a stdio server. See [docs/mcp.md](docs/mcp.md) for tool schemas and `concise` vs `detailed` response formats.
 
 
 <p align="center"><img src="docs/readme/divider.svg" alt="" width="960" height="3"></p>
@@ -195,11 +199,11 @@ See [docs/mcp.md](docs/mcp.md) for tool schemas and `concise` vs `detailed` resp
 
 
 ### How do I transcribe an audio or video file longer than 15 minutes with speaker labels?
-AuraScribe automatically detects files longer than 14 minutes or larger than 12 MB, extracts 16 kHz mono 48 kbps speech chunks via `ffmpeg`, transcribes them in parallel with `gemini-transcribe-1`, attributes speaker names, and merges consecutive same-speaker turns across chunk boundaries. Run `aurascribe transcribe long_video.mp4 --speakers "Host,Guest" --out out.md`.
+Install FFmpeg with ffprobe. AuraScribe splits recordings longer than 14 minutes or larger than 12 MiB and transcribes the parts in parallel. Speaker numbers restart per part. Only confident name matches carry across parts. Run `aurascribe transcribe long_video.mp4 --speakers "Host,Guest" --out out.md`.
 
 ### Can AuraScribe transcribe YouTube links, X Spaces, and recorded meetings?
-- **YouTube, Loom, Vimeo, and 1,000+ video sites:** Pass the URL directly when `yt-dlp` is installed on your machine.
-- **X Spaces:** Pass any 13-character or 14-character X Space replay URL; AuraScribe resolves the HLS audio and pulls the official speaker roster automatically.
+- **YouTube, Loom, Vimeo and other supported sites:** Pass the URL directly when `yt-dlp` is installed on your machine.
+- **X Spaces:** Use a public replay that your installed version of `yt-dlp` supports, or supply the saved recording. Add speaker names with `--speakers`.
 - **Meetings:** Pass downloaded Zoom, Google Meet, Microsoft Teams, or Riverside recording files or direct download links.
 
 ### How do I keep technical terms, brand names, and speaker names spelled accurately?
@@ -209,7 +213,7 @@ Pass `--speakers "Name One,Name Two"` and an optional newline-separated `--vocab
 Add `--index transcripts.db` when transcribing to store speaker-attributed blocks with FTS5 full-text search and compact 768-dimensional `gemini-embedding-001` vectors. Query anytime with `aurascribe search transcripts.db "your question"`.
 
 ### How do I include timestamps or export SRT subtitles?
-Pass `--timestamps` to include `[start - end]` markers in Markdown or plain text, or pass `--format srt` for subtitle files and `--format json` for structured turn data. SRT output uses hour, minute, second and millisecond timestamps. Long turns with space-separated words are split into shorter captions with estimated timing inside each turn.
+Pass `--timestamps` to include `[start - end]` markers in Markdown or plain text, or pass `--format srt` or `--format vtt` for subtitle files and `--format json` for structured turn data. SRT output uses hour, minute, second and millisecond timestamps. Long turns with space-separated words are split into shorter captions with estimated timing inside each turn.
 
 
 <p align="center"><img src="docs/readme/divider.svg" alt="" width="960" height="3"></p>
@@ -222,7 +226,8 @@ Pass `--timestamps` to include `[start - end]` markers in Markdown or plain text
 Remove the installed binary from `~/.local/bin/aurascribe` (or `~/.cargo/bin/aurascribe` if installed via Cargo):
 
 ```bash
-rm -f ~/.local/bin/aurascribe ~/.cargo/bin/aurascribe
+rm -f "${AURASCRIBE_INSTALL_DIR:-$HOME/.local/bin}/aurascribe" "$HOME/.cargo/bin/aurascribe"
+rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/aurascribe"
 ```
 
 Remove any optional SQLite index files you created (`*.db`) if you want to clear local transcript indexes.

@@ -24,9 +24,13 @@ inputs:
     required: false
     default: "verbatim"
   format:
-    description: "Output format: md, txt, json, or srt"
+    description: "Output format: md, txt, json, srt, or vtt"
     required: false
     default: "md"
+  language:
+    description: "Comma-separated language hints such as en,es"
+    required: false
+    default: ""
   index:
     description: "Optional SQLite hybrid search index path (e.g. transcripts.db)"
     required: false
@@ -49,11 +53,21 @@ outputs:
 runs:
   using: "composite"
   steps:
+    - name: Check media tools
+      shell: bash
+      run: |
+        for tool in ffmpeg ffprobe; do
+          command -v "$tool" >/dev/null || { echo "::error::Install FFmpeg (with ffprobe) before running AuraScribe."; exit 1; }
+        done
+        command -v yt-dlp >/dev/null || echo "::notice::Install yt-dlp before using a hosted video or Space replay."
     - name: Install AuraScribe binary
       shell: bash
       run: |
-        curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash
-        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        export AURASCRIBE_INSTALL_DIR="$RUNNER_TEMP/aurascribe-bin"
+        AURASCRIBE_VERSION=$(sed -n 's/^  "version": "\([^"]*\)",*/\1/p' "$GITHUB_ACTION_PATH/package.json")
+        : "${AURASCRIBE_VERSION:?Missing package version}"
+        export AURASCRIBE_VERSION
+        bash "$GITHUB_ACTION_PATH/scripts/install.sh"
     - name: Run AuraScribe transcription
       shell: bash
       env:
@@ -61,6 +75,7 @@ runs:
         AS_INPUT: ${{ inputs.input }}
         AS_OUT: ${{ inputs.out }}
         AS_SPEAKERS: ${{ inputs.speakers }}
+        AS_LANGUAGE: ${{ inputs.language }}
         AS_MODE: ${{ inputs.mode }}
         AS_FORMAT: ${{ inputs.format }}
         AS_INDEX: ${{ inputs.index }}
@@ -69,7 +84,8 @@ runs:
       run: |
         ARGS=(transcribe "$AS_INPUT" --mode "$AS_MODE" --format "$AS_FORMAT" --out "$AS_OUT")
         [ -n "$AS_SPEAKERS" ] && ARGS+=(--speakers "$AS_SPEAKERS")
+        [ -n "$AS_LANGUAGE" ] && ARGS+=(--language "$AS_LANGUAGE")
         [ -n "$AS_INDEX" ] && ARGS+=(--index "$AS_INDEX")
         [ -n "$AS_VOCAB" ] && ARGS+=(--vocab "$AS_VOCAB")
         if [ "$AS_SAVE_AUDIO" = "true" ]; then ARGS+=(--save-audio); elif [ -n "$AS_SAVE_AUDIO" ]; then ARGS+=(--save-audio "$AS_SAVE_AUDIO"); fi
-        aurascribe "${ARGS[@]}"
+        "$RUNNER_TEMP/aurascribe-bin/aurascribe" "${ARGS[@]}"

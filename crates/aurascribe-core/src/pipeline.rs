@@ -1,17 +1,18 @@
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use futures::stream::{self, StreamExt};
+use reqwest::Url;
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use crate::format::{
     default_audio_filename, default_transcript_filename, format_hms, merge_consecutive_turns,
-    parse_raw_turns, parse_timestamp_secs, render_named_transcript, shift_turn_timestamps,
-    NamedTranscriptMeta, OutputFormat, PartSection, Turn,
+    parse_raw_turns, render_named_transcript, shift_turn_timestamps, NamedTranscriptMeta,
+    OutputFormat, PartSection, Turn,
 };
 use crate::gemini::{GeminiClient, TranscribeOptions};
-use crate::index::TranscriptIndex;
+use crate::index::{index_passages, TranscriptIndex};
 use crate::media::{export_audio_mp3, prepare_chunks, resolve_input};
 
 #[derive(Debug, Clone)]
@@ -20,6 +21,7 @@ pub struct PipelineConfig {
     pub title_override: Option<String>,
     pub speakers: Vec<String>,
     pub vocab: Vec<String>,
+    pub language_codes: Vec<String>,
     pub mode: String,
     pub format: OutputFormat,
     pub include_timestamps: bool,
@@ -42,79 +44,147 @@ pub struct PipelineResult {
     pub rendered: String,
     pub indexed_doc_id: Option<i64>,
     pub audio_path: Option<PathBuf>,
+    pub models: Vec<String>,
+    pub embedded: bool,
+    pub warnings: Vec<String>,
+    /// One-based part numbers, matching the Markdown headings.
+    pub failed_parts: Vec<usize>,
 }
 
 pub async fn run_transcription_pipeline(
     client: &GeminiClient,
     cfg: &PipelineConfig,
 ) -> Result<PipelineResult> {
+    run_transcription_pipeline_with_progress(client, cfg, |_, _| {}).await
+}
+
+pub async fn run_transcription_pipeline_with_progress(
+    client: &GeminiClient,
+    cfg: &PipelineConfig,
+    progress: impl Fn(usize, usize) + Send + Sync,
+) -> Result<PipelineResult> {
+    ensure!(
+        (1..=6).contains(&cfg.concurrency),
+        "Concurrency must be between 1 and 6"
+    );
+    let mut warnings = Vec::new();
     let tmp = TempDir::new()?;
     let resolved = resolve_input(&cfg.input, tmp.path()).await?;
     let title = cfg.title_override.clone().unwrap_or(resolved.title);
-    let default_filename = default_transcript_filename(&title, cfg.format);
 
-    let mut audio_path = None;
-    if let Some(requested_audio) = &cfg.save_audio {
-        let dest = if requested_audio.as_os_str().is_empty() {
-            PathBuf::from(default_audio_filename(&title))
-        } else if requested_audio.is_dir() {
-            requested_audio.join(default_audio_filename(&title))
-        } else {
-            requested_audio.clone()
-        };
-        export_audio_mp3(&resolved.local_audio_path, &dest)?;
-        audio_path = Some(dest);
-    }
-
-    let mut candidate_speakers = cfg.speakers.clone();
-    for s in resolved.candidate_speakers {
-        if !candidate_speakers.contains(&s) {
-            candidate_speakers.push(s);
+    // FFmpeg and ffprobe are blocking subprocesses. Leave runtime workers
+    // available for MCP ping and cancellation while media is prepared.
+    let requested = cfg.save_audio.clone();
+    let audio_name = default_audio_filename(&title);
+    let source_path = resolved.local_audio_path;
+    let (_tmp, chunks, audio_path) = tokio::task::spawn_blocking(move || {
+        let audio_path = requested.map(|path| {
+            if path.as_os_str().is_empty() {
+                PathBuf::from(&audio_name)
+            } else if path.is_dir() {
+                path.join(&audio_name)
+            } else {
+                path
+            }
+        });
+        if let Some(dest) = &audio_path {
+            export_audio_mp3(&source_path, dest)?;
         }
-    }
+        let chunks = prepare_chunks(&source_path, tmp.path())?;
+        Ok::<_, anyhow::Error>((tmp, chunks, audio_path))
+    })
+    .await??;
 
-    let mut vocab = cfg.vocab.clone();
-    for s in &candidate_speakers {
-        if !vocab.contains(s) {
-            vocab.push(s.clone());
-        }
-    }
-
-    let chunks = prepare_chunks(&resolved.local_audio_path, tmp.path())?;
+    let candidate_speakers = unique_terms(
+        cfg.speakers
+            .iter()
+            .chain(&resolved.candidate_speakers)
+            .map(|name| speaker_name(name)),
+    );
+    let vocab = vocabulary(&candidate_speakers, &cfg.vocab, &mut warnings);
+    let total_chunks = chunks.len();
+    ensure!(total_chunks > 0, "No audio chunks to transcribe");
     let opts = TranscribeOptions {
         model: cfg.model.clone(),
-        fallback_model: Some("gemini-3.5-transcribe".to_string()),
         mode: cfg.mode.clone(),
         custom_vocabulary: vocab,
-        language_codes: Vec::new(),
+        language_codes: unique_terms(cfg.language_codes.iter().cloned()),
+        ..TranscribeOptions::default()
     };
 
-    let concurrency = cfg.concurrency.clamp(1, 6);
-    let indexed_chunks: Vec<(usize, PathBuf, String)> = chunks
-        .into_iter()
-        .enumerate()
-        .map(|(i, (p, m))| (i, p, m))
-        .collect();
-    let total_chunks = indexed_chunks.len();
-
-    let mut results: Vec<(usize, String)> = stream::iter(indexed_chunks)
-        .map(|(idx, path, mime)| {
-            let cli = client.clone();
-            let o = opts.clone();
+    // Indexing is optional. Check the database before the first billed call,
+    // but preserve the transcript even when opening or writing the index fails.
+    let index = cfg
+        .index_db
+        .as_deref()
+        .and_then(|db_path| match open_index(db_path) {
+            Ok(index) => Some(index),
+            Err(err) => {
+                warnings.push(format!("Cannot open index {}: {err:#}", db_path.display()));
+                None
+            }
+        });
+    let jobs = stream::iter(chunks.into_iter().enumerate())
+        .map(|(idx, (path, mime))| {
+            let opts = &opts;
             async move {
-                let bytes = tokio::fs::read(&path).await?;
-                let (raw_text, _used_model) = cli.transcribe_bytes(&bytes, &mime, &o).await?;
-                Ok::<(usize, String), anyhow::Error>((idx, raw_text))
+                let result = match tokio::fs::read(path).await {
+                    Ok(bytes) => client.transcribe_bytes(&bytes, &mime, opts).await,
+                    Err(err) => Err(err.into()),
+                };
+                (idx, result)
             }
         })
-        .buffer_unordered(concurrency)
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
-
+        .buffer_unordered(cfg.concurrency)
+        .enumerate()
+        .map(|(done, result)| {
+            progress(done + 1, total_chunks);
+            result
+        });
+    let mut results = jobs.collect::<Vec<_>>().await;
     results.sort_by_key(|(idx, _)| *idx);
+    let recording = Recording {
+        title,
+        audio_path,
+        candidate_speakers,
+        index,
+        warnings,
+    };
+    finish_transcript(
+        client,
+        cfg,
+        recording,
+        results.into_iter().map(|(_, result)| result).collect(),
+    )
+    .await
+}
 
+struct Recording {
+    title: String,
+    audio_path: Option<PathBuf>,
+    candidate_speakers: Vec<String>,
+    index: Option<TranscriptIndex>,
+    warnings: Vec<String>,
+}
+
+async fn finish_transcript(
+    client: &GeminiClient,
+    cfg: &PipelineConfig,
+    recording: Recording,
+    results: Vec<Result<(String, String)>>,
+) -> Result<PipelineResult> {
+    let Recording {
+        title,
+        audio_path,
+        candidate_speakers,
+        index,
+        mut warnings,
+    } = recording;
+    let source = display_source(&cfg.input);
+    let default_filename = default_transcript_filename(&title, cfg.format);
+    let total_chunks = results.len();
+    let mut failed_parts = Vec::new();
+    let mut models = Vec::new();
     let mut all_turns: Vec<Turn> = Vec::new();
     let mut parts: Vec<PartSection> = Vec::new();
     let mut raw_turns_count = 0usize;
@@ -122,9 +192,38 @@ pub async fn run_transcription_pipeline(
     let mut medium_confidence = 0usize;
     let mut unconfirmed = 0usize;
 
-    for (idx, raw_text) in results {
+    for (idx, result) in results.into_iter().enumerate() {
+        let (raw_text, used_model) = match result {
+            Ok(output) => output,
+            Err(err) => {
+                failed_parts.push(idx + 1);
+                warnings.push(format!(
+                    "Transcription failed for part {}: {err:#}",
+                    idx + 1
+                ));
+                parts.push(PartSection {
+                    part_number: idx + 1,
+                    time_range: part_time_range(idx, total_chunks, &[]),
+                    speaker_map: Vec::new(),
+                    turns: Vec::new(),
+                });
+                continue;
+            }
+        };
+        if !models.contains(&used_model) {
+            models.push(used_model);
+        }
         let parsed = parse_raw_turns(&raw_text);
-        let turns = shift_turn_timestamps(&parsed, (idx as u64) * CHUNK_SECS);
+        let offset = idx as u64 * CHUNK_SECS;
+        let mut turns = shift_turn_timestamps(&parsed, offset);
+        if idx > 0 && matches!(cfg.format, OutputFormat::Srt | OutputFormat::Vtt) {
+            // A chunk of plain text still starts on its own timeline.
+            if let Some(first) = turns.first_mut() {
+                if first.start.is_none() && first.end.is_none() {
+                    first.start = Some(format_hms(offset));
+                }
+            }
+        }
         raw_turns_count += turns.len();
         let detected: Vec<String> = turns
             .iter()
@@ -133,89 +232,246 @@ pub async fn run_transcription_pipeline(
             .into_iter()
             .collect();
 
-        let spk_map: HashMap<String, String> = if !candidate_speakers.is_empty() {
-            client
+        let spk_map = if candidate_speakers.is_empty() || detected.is_empty() {
+            HashMap::new()
+        } else {
+            match client
                 .attribute_speakers(&raw_text, &detected, &candidate_speakers, &title)
                 .await
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
+            {
+                Ok(map) => map,
+                Err(err) => {
+                    warnings.push(format!(
+                        "Speaker attribution failed for part {}: {err:#}",
+                        idx + 1
+                    ));
+                    HashMap::new()
+                }
+            }
         };
 
-        let mut ordered_map: Vec<(String, String)> = Vec::new();
+        let mut ordered_map = Vec::new();
+        let mut names = HashMap::new();
         for label in &detected {
-            if let Some(mapped) = spk_map.get(label) {
-                if mapped.to_lowercase().contains("unconfirmed") {
-                    unconfirmed += 1;
-                } else if mapped.starts_with("Likely ") {
-                    medium_confidence += 1;
-                } else {
-                    high_confidence += 1;
+            let (name, confidence) = resolve_speaker(
+                label,
+                spk_map.get(label).map(String::as_str),
+                &candidate_speakers,
+                (total_chunks > 1).then_some(idx + 1),
+            );
+            if !candidate_speakers.is_empty() {
+                match confidence {
+                    Confidence::Confirmed => high_confidence += 1,
+                    Confidence::Likely => medium_confidence += 1,
+                    Confidence::Unconfirmed => unconfirmed += 1,
                 }
-                ordered_map.push((label.clone(), mapped.clone()));
-            } else if !candidate_speakers.is_empty() {
-                unconfirmed += 1;
+                ordered_map.push((speaker_name(label), name.clone()));
             }
+            names.insert(label.as_str(), name);
         }
 
-        let chunk_merged = merge_consecutive_turns(&turns, &spk_map);
+        // Keep raw timed spans for captions. Group prose within each part
+        // before merging confirmed speakers across adjacent parts.
+        for turn in &mut turns {
+            turn.speaker = names[turn.speaker.as_str()].clone();
+        }
+        let chunk_merged = merge_consecutive_turns(&turns, &HashMap::new());
         parts.push(PartSection {
             part_number: idx + 1,
             time_range: part_time_range(idx, total_chunks, &chunk_merged),
             speaker_map: ordered_map,
-            turns: chunk_merged.clone(),
+            turns: chunk_merged,
         });
-        all_turns.extend(chunk_merged);
+        all_turns.extend(turns);
     }
 
-    let final_turns = merge_consecutive_turns(&all_turns, &HashMap::new());
+    ensure!(!models.is_empty(), "{}", warnings.join("\n"));
+    let model = models.join(", ");
+    // A missed part must never join speech on opposite sides of the gap.
+    let final_turns = if failed_parts.is_empty() {
+        merge_consecutive_turns(&all_turns, &HashMap::new())
+    } else {
+        parts
+            .iter()
+            .flat_map(|part| part.turns.iter().cloned())
+            .collect()
+    };
     let meta = NamedTranscriptMeta {
         title: &title,
-        source: &cfg.input,
-        model: &cfg.model,
+        source: &source,
+        model: &model,
         candidate_speakers: &candidate_speakers,
         parts: &parts,
         high_confidence,
         medium_confidence,
         unconfirmed,
     };
-    let rendered = render_named_transcript(
-        &meta,
-        &final_turns,
-        cfg.format,
-        cfg.include_timestamps,
-    )?;
+    let render_turns = match cfg.format {
+        OutputFormat::Srt | OutputFormat::Vtt => &all_turns,
+        _ => &final_turns,
+    };
+    let rendered =
+        render_named_transcript(&meta, render_turns, cfg.format, cfg.include_timestamps)?;
 
     let mut indexed_doc_id = None;
-    if let Some(db_path) = &cfg.index_db {
-        let mut idx = TranscriptIndex::open(db_path)?;
-        let texts: Vec<String> = final_turns
-            .iter()
-            .map(|t| format!("{}: {}", t.speaker, t.text))
-            .collect();
-        let embs = client.embed_texts(&texts, cfg.embed_dim).await.ok();
-        let doc_id = idx.insert_document(
-            &title,
-            &cfg.input,
-            &cfg.model,
-            &final_turns,
-            embs.as_deref(),
-        )?;
-        indexed_doc_id = Some(doc_id);
+    let mut embedded = false;
+    if let Some(mut idx) = index {
+        if !failed_parts.is_empty() || final_turns.is_empty() {
+            warnings.push("Skipped indexing a partial or empty transcript".into());
+        } else {
+            let passages = index_passages(&final_turns);
+            let texts: Vec<_> = passages
+                .iter()
+                .map(|t| format!("{}: {}", t.speaker, t.text))
+                .collect();
+            let embs = match client.embed_texts(&texts, cfg.embed_dim).await {
+                Ok(v)
+                    if v.len() == passages.len()
+                        && v.iter()
+                            .all(|row| row.len() == cfg.embed_dim && !row.is_empty()) =>
+                {
+                    Some(v)
+                }
+                Ok(_) => {
+                    warnings.push(
+                        "Embedding count or dimension mismatch. Using keyword search only.".into(),
+                    );
+                    None
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "Embedding failed. Using keyword search only. {err:#}"
+                    ));
+                    None
+                }
+            };
+            match idx.insert_document_for_input(
+                &cfg.input,
+                &title,
+                &source,
+                &model,
+                &passages,
+                embs.as_deref(),
+            ) {
+                Ok(id) => {
+                    indexed_doc_id = Some(id);
+                    embedded = embs.is_some();
+                }
+                Err(err) => warnings.push(format!("Cannot store transcript in index: {err:#}")),
+            }
+        }
     }
 
     Ok(PipelineResult {
         title,
         default_filename,
-        source: cfg.input.clone(),
-        chunks_processed: total_chunks,
+        source,
+        models,
+        embedded,
+        warnings,
+        chunks_processed: total_chunks - failed_parts.len(),
+        failed_parts,
         raw_turns: raw_turns_count,
         merged_turns: final_turns.len(),
-        words: rendered.split_whitespace().count(),
+        words: final_turns
+            .iter()
+            .map(|turn| turn.text.split_whitespace().count())
+            .sum(),
         rendered,
         indexed_doc_id,
         audio_path,
     })
+}
+
+fn open_index(path: &Path) -> Result<TranscriptIndex> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    TranscriptIndex::open(path)
+}
+
+fn display_source(input: &str) -> String {
+    if let Ok(mut url) = Url::parse(input) {
+        if matches!(url.scheme(), "http" | "https") {
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            return url.to_string();
+        }
+    }
+    Path::new(input)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn unique_terms(terms: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    terms
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && seen.insert(s.to_lowercase()))
+        .collect()
+}
+
+fn vocabulary(speakers: &[String], terms: &[String], warnings: &mut Vec<String>) -> Vec<String> {
+    let mut vocab = unique_terms(speakers.iter().chain(terms).cloned());
+    if vocab.len() > 1_000 {
+        warnings.push(format!(
+            "Omitted {} terms beyond the 1,000-term vocabulary limit",
+            vocab.len() - 1_000
+        ));
+        vocab.truncate(1_000);
+    }
+    vocab
+}
+
+fn speaker_name(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(['*', '_', '[', ']', '<', '>', '`', '\\', '|', '~'], "")
+        .replace('\u{2014}', " - ")
+        .trim()
+        .to_owned()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Confidence {
+    Confirmed,
+    Likely,
+    Unconfirmed,
+}
+
+fn resolve_speaker(
+    label: &str,
+    mapped: Option<&str>,
+    candidates: &[String],
+    part: Option<usize>,
+) -> (String, Confidence) {
+    let label = speaker_name(label);
+    let scoped = |name: &str| match part {
+        Some(n) => format!("{name} (Part {n})"),
+        None => name.to_owned(),
+    };
+    if let Some(name) = mapped {
+        if candidates.iter().any(|candidate| candidate == name) {
+            return (name.to_owned(), Confidence::Confirmed);
+        }
+        if let Some(likely) = name.strip_prefix("Likely ") {
+            if candidates.iter().any(|candidate| candidate == likely) {
+                return (scoped(name), Confidence::Likely);
+            }
+        }
+    }
+    let fallback = if candidates.is_empty() {
+        label
+    } else {
+        format!("{label} (unconfirmed)")
+    };
+    (scoped(&fallback), Confidence::Unconfirmed)
 }
 
 const CHUNK_SECS: u64 = 840;
@@ -224,9 +480,10 @@ fn part_time_range(idx: usize, total_chunks: usize, turns: &[Turn]) -> String {
     let start_sec = (idx as u64) * CHUNK_SECS;
     let end_sec = if idx + 1 == total_chunks {
         turns
-            .last()
-            .and_then(|t| t.end.as_deref())
-            .and_then(parse_timestamp_secs)
+            .iter()
+            .filter_map(|t| t.end.as_deref().and_then(crate::subrip::milliseconds))
+            .max()
+            .map(|ms| ms.div_ceil(1_000))
             .filter(|&end| end > start_sec)
             .unwrap_or_else(|| (idx as u64 + 1) * CHUNK_SECS)
     } else {
@@ -238,6 +495,88 @@ fn part_time_range(idx: usize, total_chunks: usize, turns: &[Turn]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn human_readable_sources_omit_private_details() {
+        assert_eq!(
+            display_source("https://example.com/audio.wav?part=123#start"),
+            "https://example.com/audio.wav"
+        );
+        assert_eq!(display_source("/home/studio/lecture.wav"), "lecture.wav");
+    }
+
+    #[test]
+    fn speaker_names_get_priority_and_terms_are_deduplicated() {
+        let speakers = vec![" A ".into(), "a".into(), " B ".into(), "".into()];
+        let terms = (0..1_000).map(|n| n.to_string()).collect::<Vec<_>>();
+        let mut warnings = Vec::new();
+        let words = vocabulary(&speakers, &terms, &mut warnings);
+        assert_eq!(words.len(), 1_000);
+        assert_eq!(words[0], "A");
+        assert_eq!(words[1], "B");
+        assert!(warnings[0].contains("Omitted 2"));
+        assert_eq!(speaker_name("**Jana\nSmith**"), "Jana Smith");
+    }
+
+    #[test]
+    fn only_confirmed_names_get_a_cross_part_identity() {
+        let roster = vec!["Jana".to_string()];
+        let name = |mapped, part| resolve_speaker("Speaker 1", mapped, &roster, Some(part)).0;
+        assert_eq!(name(Some("Jana"), 2), "Jana");
+        assert_ne!(name(Some("Likely Jana"), 1), name(Some("Likely Jana"), 2));
+        assert_eq!(name(Some("Wrong"), 2), "Speaker 1 (unconfirmed) (Part 2)");
+        assert_eq!(name(None, 2), name(Some("Wrong"), 2));
+    }
+
+    #[tokio::test]
+    async fn a_failed_part_preserves_speech_and_timing_without_replacing_the_index() {
+        let client = GeminiClient::new("unused".into()).unwrap();
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("nested/archive.db");
+        let cfg = PipelineConfig {
+            input: "https://example.com/audio.wav?part=123".into(),
+            title_override: None,
+            speakers: vec![],
+            vocab: vec![],
+            language_codes: vec![],
+            mode: "verbatim".into(),
+            format: OutputFormat::Vtt,
+            include_timestamps: false,
+            concurrency: 1,
+            index_db: Some(db_path.clone()),
+            embed_dim: 768,
+            model: "primary".into(),
+            save_audio: None,
+        };
+        let recording = Recording {
+            title: "A long recording".into(),
+            audio_path: None,
+            candidate_speakers: vec![],
+            index: Some(open_index(&db_path).unwrap()),
+            warnings: vec![],
+        };
+        let parts = vec![
+            Ok(("[00:00.055 - 00:01.550] Speaker 1: Hello there\n[00:03.2 - 00:04] Speaker 1: Again".into(), "primary".into())),
+            Err(anyhow::anyhow!("unavailable")),
+            Ok(("[00:00.25 - 00:01] Speaker 1: Goodbye".into(), "fallback".into())),
+            Ok((String::new(), "primary".into())),
+        ];
+        let result = finish_transcript(&client, &cfg, recording, parts)
+            .await
+            .unwrap();
+        assert_eq!(result.words, 4);
+        assert_eq!(result.failed_parts, vec![2]);
+        assert_eq!(result.chunks_processed, 3);
+        assert_eq!(result.merged_turns, 2);
+        assert_eq!(result.models, ["primary", "fallback"]);
+        assert!(result.rendered.contains("00:00:03.200 --> 00:00:04.000"));
+        assert!(result.rendered.contains("00:28:00.250 --> 00:28:01.000"));
+        assert!(result.rendered.contains("Speaker 1 (Part 3): Goodbye"));
+        assert_eq!(result.source, "https://example.com/audio.wav");
+        assert!(!result.embedded);
+        assert!(result.indexed_doc_id.is_none());
+        assert!(result.warnings[0].contains("unavailable"));
+    }
 
     #[test]
     fn last_part_header_ends_at_last_turn_end() {

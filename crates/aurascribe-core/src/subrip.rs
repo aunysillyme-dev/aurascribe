@@ -1,7 +1,7 @@
-use crate::format::Turn;
+use crate::format::{OutputFormat, Turn};
 use std::fmt::Write;
 
-fn milliseconds(timestamp: &str) -> Option<u64> {
+pub(crate) fn milliseconds(timestamp: &str) -> Option<u64> {
     let mut fields = timestamp.trim().rsplit(':');
     let seconds = fields.next()?;
     let minutes = fields.next()?.parse::<u64>().ok()?;
@@ -32,9 +32,9 @@ fn milliseconds(timestamp: &str) -> Option<u64> {
         .checked_add(ms)
 }
 
-fn stamp(ms: u64) -> String {
+fn stamp(ms: u64, separator: char) -> String {
     format!(
-        "{:02}:{:02}:{:02},{:03}",
+        "{:02}:{:02}:{:02}{separator}{:03}",
         ms / 3_600_000,
         ms / 60_000 % 60,
         ms / 1000 % 60,
@@ -42,10 +42,16 @@ fn stamp(ms: u64) -> String {
     )
 }
 
-/// Turn boundaries are real when supplied. Within a merged turn we can only
-/// estimate cue boundaries, so distribute the words across its time span.
-pub(crate) fn render(turns: &[Turn]) -> String {
-    let mut out = String::new();
+/// Keep original annotation boundaries. Estimate subdivisions only when a
+/// supplied span is too long or dense for a single cue.
+pub(crate) fn render(turns: &[Turn], format: OutputFormat) -> String {
+    let webvtt = format == OutputFormat::Vtt;
+    let mut out = if webvtt {
+        String::from("WEBVTT\n\n")
+    } else {
+        String::new()
+    };
+    let separator = if webvtt { '.' } else { ',' };
     let mut cursor = 0u64;
     let mut cues = Vec::new();
     let mut previous_estimate: Option<(u64, u64)> = None;
@@ -107,12 +113,19 @@ pub(crate) fn render(turns: &[Turn]) -> String {
     }
     cues.sort_by_key(|cue| cue.0);
     for (i, (start, end, text)) in cues.into_iter().enumerate() {
+        let text = if webvtt {
+            text.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        } else {
+            writeln!(out, "{}", i + 1).unwrap();
+            text
+        };
         writeln!(
             out,
-            "{}\n{} --> {}\n{text}\n",
-            i + 1,
-            stamp(start),
-            stamp(end)
+            "{} --> {}\n{text}\n",
+            stamp(start, separator),
+            stamp(end, separator)
         )
         .unwrap();
     }
@@ -122,6 +135,10 @@ pub(crate) fn render(turns: &[Turn]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render(turns: &[Turn]) -> String {
+        super::render(turns, OutputFormat::Srt)
+    }
 
     fn turn(start: Option<&str>, end: Option<&str>, text: &str) -> Turn {
         Turn {

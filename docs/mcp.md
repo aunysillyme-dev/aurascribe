@@ -1,14 +1,55 @@
-# Embedded MCP Server (`aurascribe mcp`)
+# AuraScribe MCP server
 
-AuraScribe ships a native JSON-RPC 2.0 `stdio` MCP server inside the same binary.
+Run `aurascribe mcp` from your MCP client. The server uses JSON-RPC 2.0 over standard input and output. Set `GEMINI_API_KEY` in the environment inherited by the client for transcription, analysis and semantic search. The four plugin examples inherit the environment. Keyword search and reading transcript sections work without a key.
 
-## Launch command
-```bash
-GEMINI_API_KEY="your-key" aurascribe mcp
+The server loads its tool definitions from the [OpenAI plugin manifest](../plugins/openai/tools.json) at compile time. Send `tools/list` to read the schema embedded in your installed version.
+
+## Transcribe media
+
+Call `transcribe_media` with a local audio or video path, a direct audio link or a supported video URL. For example, this request creates a caption file in the server's `captions` folder.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "transcribe_media",
+    "arguments": {
+      "input": "interview.mp4",
+      "speakers": ["Host", "Guest"],
+      "language_codes": ["en", "es"],
+      "format": "vtt",
+      "out": "captions/"
+    },
+    "_meta": {"progressToken": "interview"}
+  }
+}
 ```
 
-## Tools
-1. **`transcribe_media`**: Transcribe local audio/video, YouTube/Loom/Vimeo URLs, direct MP3s, or X Spaces. Supports `speakers`, `vocab`, `mode` (`verbatim` | `smart`), `format` (`md` | `txt` | `json` | `srt`), `timestamps`, `out`, `index_db`, and `response_format` (`concise` | `detailed`).
-2. **`analyze_audio`**: Query tone, emotion, emphasis, or specific questions over recorded audio using `gemini-4-hydrogen`.
-3. **`search_transcript_index`**: Run hybrid SQLite FTS5 + 768-dim `gemini-embedding-001` cosine search over an AuraScribe index, with optional `speaker` filter and `response_format` (`concise` | `detailed`).
-4. **`get_transcript_section`**: Retrieve sequential speaker turns from an indexed transcript by `document_id`, `start_chunk`, and `limit`.
+- Choose `md`, `txt`, `json`, `srt` or `vtt` for `format`. Set `mode` to `verbatim` or `smart`. Use `timestamps` for timed prose.
+- `speakers` and `vocab` accept arrays of strings. Speaker names take priority within the 1,000-term vocabulary. Supply BCP-47 language hints in `language_codes`.
+- `concurrency` controls how many chunks run in parallel, from 1 to 6. The default is 3.
+- `out` accepts a file, an existing directory or a new directory ending in `/`. Missing parents are created. Omit it for `<Title> Transcript.<ext>` in the server's working directory. An explicit filename allows replacement. Automatic names preserve existing files. Use `-` for an inline transcript only.
+- `save_audio` accepts a file path, existing directory, `true` or an empty string for the default MP3 filename. Omit it or use `false` to skip audio export.
+- Set `index_db` for a searchable SQLite index. `embed_dim` defaults to 768 and accepts values from 1 to 1536. Use the same dimension throughout an index.
+
+The default `response_format` is `concise`. The JSON summary reports absolute output and audio paths, word and chunk counts, actual models, index status, warnings and a preview. Request `detailed` for the complete text followed by metadata. Inline output and late file errors also return the full transcript. Incomplete jobs report `isError` and one-based `failed_parts`. Keep the partial transcript and retry missing material. Partial jobs skip indexing.
+
+## Analyze audio
+
+Call `analyze_audio` with a local audio file up to 12 MiB in `input` and your `question`. The optional `model` defaults to `gemini-4-hydrogen`.
+
+## Search and read transcripts
+
+`search_transcript_index` opens an existing `index_db` read-only. Supply `query`, an optional `speaker` filter and `top_k` (default 8). Keyword matches use SQLite FTS5. With a key and an embedded index, search adds semantic ranking at the stored dimension.
+
+The concise JSON array contains `doc_id`, `chunk`, `speaker`, `score` and `snippet`. For the full matching passages, titles and available turn times use `response_format` set to `detailed`. The CLI provides the same concise rows with `aurascribe search transcripts.db "pricing" --json`.
+
+Pass a result's `doc_id` to `get_transcript_section` as `document_id`, along with the same `index_db`. Set `start_chunk` to a zero-based passage number (default 0) and `limit` to the number of passages to return (default 20). Long turns are split into smaller passages that retain their source turn's time range. Re-indexing the same source replaces its passages in one transaction.
+
+## Client behavior
+
+The server recognizes protocol versions `2024-11-05`, `2025-03-26` and `2025-06-18`. It answers `ping` during tool calls. Match out-of-order responses by request ID. Include `_meta.progressToken` in transcription parameters to receive `notifications/progress` after each completed chunk. Send `notifications/cancelled` with `params.requestId` to stop a running call. Already submitted provider requests may still incur usage.
+
+Malformed messages return JSON-RPC errors. Unknown tools and invalid arguments return `-32602`. Failures during a valid tool call return `isError` with the error text.

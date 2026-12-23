@@ -1,255 +1,425 @@
-use anyhow::Result;
+use crate::{
+    concise_hits, gemini, language_code, normalize_list, read_audio, search, write_transcript,
+    Output,
+};
+use anyhow::{ensure, Result};
 use aurascribe_core::format::OutputFormat;
-use aurascribe_core::gemini::GeminiClient;
 use aurascribe_core::index::TranscriptIndex;
 use aurascribe_core::media::detect_mime;
-use aurascribe_core::pipeline::{run_transcription_pipeline, PipelineConfig};
+use aurascribe_core::pipeline::{run_transcription_pipeline_with_progress, PipelineConfig};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::sync::LazyLock;
+use tokio::io::{self, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::task::{AbortHandle, JoinSet};
+
+// Clients and the server consume the exact same tool names and input schemas.
+static MANIFEST: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../plugins/openai/tools.json"))
+        .expect("valid tool manifest")
+});
 
 pub async fn run_stdio_server(api_key: Option<String>) -> Result<()> {
-    let stdin = BufReader::new(io::stdin());
-    let mut lines = stdin.lines();
-    let mut stdout = io::stdout();
+    serve(io::stdin(), io::stdout(), api_key.unwrap_or_default()).await
+}
 
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let req: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                let err = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("Parse error: {e}")}});
-                stdout.write_all(format!("{err}\n").as_bytes()).await?;
-                stdout.flush().await?;
-                continue;
+fn error(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+async fn serve(
+    input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    key: String,
+) -> Result<()> {
+    let mut lines = BufReader::new(input).lines();
+    let mut calls = JoinSet::<Value>::new();
+    let mut active = HashMap::<String, AbortHandle>::new();
+    let (updates, mut progress) =
+        tokio::sync::mpsc::unbounded_channel::<(tokio::task::Id, Value)>();
+    let mut eof = false;
+
+    while !eof || !calls.is_empty() {
+        let response = tokio::select! {
+            biased;
+            Some((sender, update)) = progress.recv() => {
+                if !active.values().any(|h| h.id() == sender) {continue;}
+                update
+            }
+            Some(finished) = calls.join_next_with_id(), if !calls.is_empty() => {
+                let (task, response) = match finished {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let Some((id, _)) = active.iter().find(|(_,h)| h.id() == err.id()) else {continue;};
+                        (err.id(), error(&serde_json::from_str(id)?, -32603, "Tool task failed"))
+                    }
+                };
+                let id = response["id"].to_string();
+                // A cancellation can reach us after completion but before the reply.
+                if !active.get(&id).is_some_and(|h| h.id() == task) {continue;}
+                active.remove(&id);
+                response
+            }
+            result = lines.next_line(), if !eof => {
+                let Some(line) = result? else {eof = true; continue;};
+                if line.trim().is_empty() {continue;}
+                match serde_json::from_str::<Value>(&line) {
+                    Err(e) => error(&Value::Null, -32700, &format!("Parse error: {e}")),
+                    Ok(request) => {
+                        let Some(reply) = handle_request(request, &key, &mut active, &mut calls, &updates)
+                        else {continue;};
+                        reply
+                    }
+                }
             }
         };
-
-        let id = req.get("id").cloned();
-        let method = req["method"].as_str().unwrap_or("");
-
-        // JSON-RPC notifications have no id and expect no response
-        if id.is_none() {
-            continue;
-        }
-
-        let resp = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "aurascribe", "version": env!("CARGO_PKG_VERSION") }
-                }
-            }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "tools": [
-                        {
-                            "name": "transcribe_media",
-                            "description": "Transcribe local audio/video files, YouTube/Loom/Vimeo URLs, podcast MP3 URLs, or X Spaces using Gemini Transcribe 1 with automatic 14-minute chunked speaker diarization, speaker-name attribution, consecutive-turn grouping, and optional SQLite embedding indexing.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "input": { "type": "string", "description": "Local file path, YouTube/video URL, direct MP3 URL, or X Space URL" },
-                                    "speakers": { "type": "array", "items": { "type": "string" }, "description": "Optional speaker names for attribution and custom vocabulary" },
-                                    "vocab": { "type": "array", "items": { "type": "string" }, "description": "Optional custom vocabulary terms (up to 1,000)" },
-                                    "mode": { "type": "string", "enum": ["verbatim", "smart"], "default": "verbatim" },
-                                    "format": { "type": "string", "enum": ["md", "txt", "json", "srt"], "default": "md" },
-                                    "timestamps": { "type": "boolean", "default": false },
-                                    "out": { "type": "string", "description": "Optional output file or directory path (defaults to <Title> Transcript.<ext>)" },
-                                    "save_audio": { "type": "string", "description": "Optional MP3 output path (or empty string / true for <Title> Audio.mp3)" },
-                                    "index_db": { "type": "string", "description": "Optional SQLite index path for hybrid semantic search" },
-                                    "response_format": { "type": "string", "enum": ["concise", "detailed"], "default": "concise" }
-                                },
-                                "required": ["input"]
-                            }
-                        },
-                        {
-                            "name": "analyze_audio",
-                            "description": "Analyze tone, emotion, emphasis, or answer questions directly from an audio file using Gemini Audio Understanding (gemini-4-hydrogen).",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "input": { "type": "string", "description": "Local audio file path" },
-                                    "question": { "type": "string", "description": "Question or analysis prompt" },
-                                    "model": { "type": "string", "default": "gemini-4-hydrogen" }
-                                },
-                                "required": ["input", "question"]
-                            }
-                        },
-                        {
-                            "name": "search_transcript_index",
-                            "description": "Run hybrid FTS5 + 768-dim Gemini embedding search over an AuraScribe SQLite transcript index.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "index_db": { "type": "string", "description": "Path to AuraScribe SQLite index" },
-                                    "query": { "type": "string", "description": "Search query" },
-                                    "speaker": { "type": "string", "description": "Optional speaker name filter" },
-                                    "top_k": { "type": "integer", "default": 8 },
-                                    "response_format": { "type": "string", "enum": ["concise", "detailed"], "default": "concise" }
-                                },
-                                "required": ["index_db", "query"]
-                            }
-                        },
-                        {
-                            "name": "get_transcript_section",
-                            "description": "Retrieve sequential speaker turns from an AuraScribe SQLite index starting at a chunk index.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "index_db": { "type": "string" },
-                                    "document_id": { "type": "integer" },
-                                    "start_chunk": { "type": "integer", "default": 0 },
-                                    "limit": { "type": "integer", "default": 20 }
-                                },
-                                "required": ["index_db", "document_id"]
-                            }
-                        }
-                    ]
-                }
-            }),
-            "tools/call" => {
-                let name = req["params"]["name"].as_str().unwrap_or("");
-                let args = &req["params"]["arguments"];
-                match dispatch_tool(name, args, api_key.as_deref()).await {
-                    Ok(text) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "content": [{ "type": "text", "text": text }] }
-                    }),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] }
-                    }),
-                }
-            }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }),
-        };
-
-        stdout.write_all(format!("{resp}\n").as_bytes()).await?;
-        stdout.flush().await?;
+        output.write_all(format!("{response}\n").as_bytes()).await?;
+        output.flush().await?;
     }
     Ok(())
 }
 
-async fn dispatch_tool(name: &str, args: &Value, cli_key: Option<&str>) -> Result<String> {
-    let key = cli_key
-        .map(String::from)
-        .or_else(|| std::env::var("GEMINI_API_KEY").ok())
-        .unwrap_or_default();
-
-    match name {
-        "transcribe_media" => {
-            let client = GeminiClient::new(key)?;
-            let input = args["input"].as_str().ok_or_else(|| anyhow::anyhow!("missing input"))?;
-            let speakers: Vec<String> = args["speakers"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            let vocab: Vec<String> = args["vocab"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            let format = OutputFormat::parse(args["format"].as_str().unwrap_or("md"))?;
-            let cfg = PipelineConfig {
-                input: input.to_string(),
-                title_override: None,
-                speakers,
-                vocab,
-                mode: args["mode"].as_str().unwrap_or("verbatim").to_string(),
-                format,
-                include_timestamps: args["timestamps"].as_bool().unwrap_or(false),
-                concurrency: 3,
-                index_db: args["index_db"].as_str().map(PathBuf::from),
-                embed_dim: 768,
-                model: "gemini-transcribe-1".to_string(),
-                save_audio: args.get("save_audio").and_then(|v| {
-                    if v.as_bool() == Some(true) { Some(PathBuf::new()) }
-                    else { v.as_str().map(PathBuf::from) }
-                }),
+fn handle_request(
+    request: Value,
+    key: &str,
+    active: &mut HashMap<String, AbortHandle>,
+    calls: &mut JoinSet<Value>,
+    updates: &tokio::sync::mpsc::UnboundedSender<(tokio::task::Id, Value)>,
+) -> Option<Value> {
+    let id = &request["id"];
+    let method = request["method"].as_str().unwrap_or_default();
+    let params = &request["params"];
+    if request["jsonrpc"] != "2.0"
+        || method.is_empty()
+        || !(id.is_null() || id.is_string() || id.is_number())
+    {
+        return Some(error(&Value::Null, -32600, "Invalid Request"));
+    }
+    if request.get("id").is_none() {
+        if method == "notifications/cancelled" {
+            if let Some(handle) = active.remove(&params["requestId"].to_string()) {
+                handle.abort();
+            }
+        }
+        return None;
+    }
+    if !params.is_null() && !params.is_object() {
+        return Some(error(id, -32602, "Expected object params"));
+    }
+    if active.contains_key(&id.to_string()) {
+        return Some(error(id, -32600, "Request id already in use"));
+    }
+    let result = match method {
+        "ping" => json!({}),
+        "initialize" => {
+            let version = match params["protocolVersion"].as_str() {
+                Some(v @ ("2024-11-05" | "2025-03-26")) => v,
+                _ => "2025-06-18",
             };
-            let res = run_transcription_pipeline(&client, &cfg).await?;
-            if let Some(out) = args["out"].as_str() {
-                tokio::fs::write(out, &res.rendered).await?;
+            json!({
+                "protocolVersion": version,
+                "capabilities": {"tools":{}},
+                "serverInfo":{"name":"aurascribe","version":env!("CARGO_PKG_VERSION")}
+            })
+        }
+        "tools/list" => json!({"tools": MANIFEST["tools"]}),
+        "tools/call" => {
+            let name = params["name"].as_str().unwrap_or_default();
+            let args = &params["arguments"];
+            if let Err(err) = validate_arguments(name, args) {
+                return Some(error(id, -32602, &err.to_string()));
             }
-            let detailed = args["response_format"].as_str() == Some("detailed");
-            if detailed {
-                Ok(res.rendered)
+            let progress_token = params["_meta"]["progressToken"].clone();
+            let updates = updates.clone();
+            let name = name.to_string();
+            let args = args.clone();
+            let id = id.clone();
+            let request_id = id.to_string();
+            let key = key.to_owned();
+            let handle = calls.spawn(async move {
+                let report = |completed: usize, total: usize| {
+                    if progress_token.is_number() || progress_token.is_string() {
+                        let _ = updates.send((tokio::task::id(), json!({
+                            "jsonrpc":"2.0","method":"notifications/progress",
+                            "params":{"progressToken":progress_token,"progress":completed,"total":total}
+                        })));
+                    }
+                };
+                let result = match dispatch_tool(&name, &args, key, report).await {
+                    Ok(result) => result,
+                    Err(err) => json!({"isError":true,"content":[text(format!("{err:#}"))]}),
+                };
+                json!({"jsonrpc":"2.0","id": id,"result":result})
+            });
+            active.insert(request_id, handle);
+            return None;
+        }
+        _ => return Some(error(id, -32601, &format!("Method not found: {method}"))),
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+// The manifest uses a small subset of JSON Schema. Reject bad arguments
+// before making a request or opening an output file.
+fn validate_arguments(name: &str, args: &Value) -> Result<()> {
+    let tool = MANIFEST["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == name)
+        .ok_or_else(|| anyhow::anyhow!("Unknown tool: {name}"))?;
+    let schema = &tool["inputSchema"];
+    let args = args
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("Expected tool arguments"))?;
+    for key in schema["required"].as_array().unwrap() {
+        ensure!(args.contains_key(key.as_str().unwrap()), "Missing {key}");
+    }
+    for (key, value) in args {
+        let prop = &schema["properties"][key.as_str()];
+        ensure!(!prop.is_null(), "Unknown argument: {key}");
+        let valid = match prop["type"].as_str() {
+            Some("string") => value
+                .as_str()
+                .is_some_and(|s| prop["minLength"].is_null() || !s.trim().is_empty()),
+            Some("boolean") => value.is_boolean(),
+            Some("array") => value
+                .as_array()
+                .is_some_and(|a| a.iter().all(Value::is_string)),
+            Some("integer") => value.as_i64().is_some_and(|i| {
+                i >= prop["minimum"].as_i64().unwrap_or(i64::MIN)
+                    && i <= prop["maximum"].as_i64().unwrap_or(i64::MAX)
+            }),
+            _ if key == "save_audio" => value.is_boolean() || value.is_string(),
+            _ => false,
+        };
+        ensure!(
+            valid
+                && prop["enum"]
+                    .as_array()
+                    .is_none_or(|values| values.contains(value)),
+            "Invalid {key}"
+        );
+        if key == "language_codes" {
+            for code in value.as_array().unwrap() {
+                language_code(code.as_str().unwrap()).map_err(anyhow::Error::msg)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn text(value: String) -> Value {
+    json!({"type":"text","text":value})
+}
+
+fn strings(args: &Value, name: &str) -> Vec<String> {
+    normalize_list(
+        args[name]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect(),
+    )
+}
+
+async fn dispatch_tool(
+    name: &str,
+    args: &Value,
+    key: String,
+    report: impl Fn(usize, usize) + Send + Sync,
+) -> Result<Value> {
+    // Argument presence and types have already been checked against tools/list.
+    let detailed = args["response_format"] == "detailed";
+    let result = match name {
+        "transcribe_media" => {
+            let client = gemini(key)?;
+            let cfg = PipelineConfig {
+                input: args["input"].as_str().unwrap().to_string(),
+                title_override: None,
+                speakers: strings(args, "speakers"),
+                vocab: strings(args, "vocab"),
+                language_codes: strings(args, "language_codes"),
+                mode: args["mode"].as_str().unwrap_or("verbatim").to_string(),
+                format: OutputFormat::parse(args["format"].as_str().unwrap_or("md"))?,
+                include_timestamps: args["timestamps"].as_bool().unwrap_or(false),
+                concurrency: args["concurrency"].as_u64().unwrap_or(3) as usize,
+                index_db: args["index_db"].as_str().map(PathBuf::from),
+                embed_dim: args["embed_dim"].as_u64().unwrap_or(768) as usize,
+                model: "gemini-transcribe-1".to_string(),
+                save_audio: match args["save_audio"].as_bool() {
+                    Some(true) => Some(PathBuf::new()),
+                    _ => args["save_audio"].as_str().map(PathBuf::from),
+                },
+            };
+            let destination = Output::prepare(args["out"].as_str().map(PathBuf::from), &cfg)?;
+            let mut res = run_transcription_pipeline_with_progress(&client, &cfg, report).await?;
+            let mut out = destination.path(&res.default_filename);
+            if let Some(path) = &out {
+                if let Err(err) = write_transcript(path, &res.rendered, destination.automatic()) {
+                    res.warnings.push(format!(
+                        "Cannot write {}: {err:#}. Returning transcript inline.",
+                        path.display()
+                    ));
+                    out = None;
+                }
+            }
+            let audio_path = res
+                .audio_path
+                .as_ref()
+                .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()));
+            let mut summary = json!({
+                "title":res.title, "models":res.models, "chunks_processed":res.chunks_processed,
+                "raw_turns":res.raw_turns, "merged_turns":res.merged_turns, "words":res.words,
+                "out":out, "audio_path":audio_path, "indexed_doc_id":res.indexed_doc_id,
+                "embedded":res.embedded, "warnings":res.warnings, "failed_parts":res.failed_parts,
+            });
+            let mut content = Vec::new();
+            if detailed || out.is_none() {
+                content.push(text(res.rendered));
             } else {
-                Ok(serde_json::to_string_pretty(&json!({
-                    "title": res.title,
-                    "chunks_processed": res.chunks_processed,
-                    "raw_turns": res.raw_turns,
-                    "merged_turns": res.merged_turns,
-                    "words": res.words,
-                    "out": args["out"].as_str(),
-                    "indexed_doc_id": res.indexed_doc_id,
-                    "preview": res.rendered.chars().take(1200).collect::<String>(),
-                }))?)
+                summary["preview"] = json!(res.rendered.chars().take(1200).collect::<String>());
             }
+            content.push(text(summary.to_string()));
+            return Ok(json!({"content":content, "isError":!res.failed_parts.is_empty()}));
         }
         "analyze_audio" => {
-            let client = GeminiClient::new(key)?;
-            let input = args["input"].as_str().ok_or_else(|| anyhow::anyhow!("missing input"))?;
-            let question = args["question"].as_str().ok_or_else(|| anyhow::anyhow!("missing question"))?;
+            let client = gemini(key)?;
+            let input = Path::new(args["input"].as_str().unwrap());
+            let question = args["question"].as_str().unwrap();
             let model = args["model"].as_str().unwrap_or("gemini-4-hydrogen");
-            let bytes = tokio::fs::read(input).await?;
-            let mime = detect_mime(Path::new(input));
-            client.analyze_audio(&bytes, mime, question, model).await
+            let bytes = read_audio(input).await?;
+            client
+                .analyze_audio(&bytes, detect_mime(input), question, model)
+                .await?
         }
         "search_transcript_index" => {
-            let db = args["index_db"].as_str().ok_or_else(|| anyhow::anyhow!("missing index_db"))?;
-            let query = args["query"].as_str().ok_or_else(|| anyhow::anyhow!("missing query"))?;
-            let speaker = args["speaker"].as_str();
+            let db = Path::new(args["index_db"].as_str().unwrap());
+            let query = args["query"].as_str().unwrap();
             let top_k = args["top_k"].as_u64().unwrap_or(8) as usize;
-            let idx = TranscriptIndex::open_read_only(Path::new(db))?;
-            let qvec = if key.trim().is_empty() {
-                None
-            } else if let Some(dim) = idx.embedding_dim()? {
-                let client = GeminiClient::new(key)?;
-                client.embed_texts(&[query.to_string()], dim).await.ok().and_then(|v| v.into_iter().next())
-            } else {
-                None
-            };
-            let hits = idx.hybrid_search(query, qvec.as_deref(), speaker, top_k)?;
-            let detailed = args["response_format"].as_str() == Some("detailed");
+            let hits = search(db, query, args["speaker"].as_str(), top_k, key).await?;
             if detailed {
-                Ok(serde_json::to_string_pretty(&hits)?)
+                serde_json::to_string_pretty(&hits)?
             } else {
-                let concise: Vec<Value> = hits
-                    .into_iter()
-                    .map(|h| json!({
-                        "doc_id": h.document_id,
-                        "chunk": h.chunk_index,
-                        "speaker": h.speaker,
-                        "score": (h.score * 1000.0).round() / 1000.0,
-                        "snippet": h.content.chars().take(280).collect::<String>(),
-                    }))
-                    .collect();
-                Ok(serde_json::to_string_pretty(&concise)?)
+                serde_json::to_string(&concise_hits(&hits))?
             }
         }
         "get_transcript_section" => {
-            let db = args["index_db"].as_str().ok_or_else(|| anyhow::anyhow!("missing index_db"))?;
-            let doc_id = args["document_id"].as_i64().ok_or_else(|| anyhow::anyhow!("missing document_id"))?;
+            let db = Path::new(args["index_db"].as_str().unwrap());
+            let doc_id = args["document_id"].as_i64().unwrap();
             let start = args["start_chunk"].as_i64().unwrap_or(0);
             let limit = args["limit"].as_i64().unwrap_or(20);
-            let idx = TranscriptIndex::open_read_only(Path::new(db))?;
-            let hits = idx.get_section(doc_id, start, limit)?;
-            Ok(serde_json::to_string_pretty(&hits)?)
+            let idx = TranscriptIndex::open_read_only(db)?;
+            serde_json::to_string_pretty(&idx.get_section(doc_id, start, limit)?)?
         }
         other => anyhow::bail!("Unknown tool: {other}"),
+    };
+    Ok(json!({"content":[text(result)]}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn replies_to_protocol_messages_and_rejects_bad_requests() {
+        let input = concat!(
+            "42\n",
+            "[]\n",
+            "{broken\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"typo","arguments":{}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"transcribe_media","arguments":{}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/list"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"transcribe_media","arguments":{"input":"a.wav"}}}"#,
+            "\n"
+        );
+        let mut output = Vec::new();
+        serve(input.as_bytes(), &mut output, String::new())
+            .await
+            .unwrap();
+        let messages: Vec<Value> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(messages.len(), 9);
+        for (idx, code) in [
+            (0, -32600),
+            (1, -32600),
+            (2, -32700),
+            (5, -32602),
+            (6, -32602),
+        ] {
+            assert_eq!(messages[idx]["error"]["code"], code);
+        }
+        assert_eq!(messages[3]["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(messages[4]["result"], json!({}));
+        assert_eq!(messages[7]["result"]["tools"], MANIFEST["tools"]);
+        assert_eq!(messages[8]["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn ping_and_cancellation_are_handled_while_a_call_is_pending() {
+        let mut calls = JoinSet::<Value>::new();
+        let handle = calls.spawn(std::future::pending());
+        let mut active = HashMap::from([("1".to_string(), handle)]);
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let ping = json!({"jsonrpc":"2.0","id":2,"method":"ping"});
+        let result = handle_request(ping, "", &mut active, &mut calls, &updates).unwrap();
+        assert_eq!(result["result"], json!({}));
+        let cancel =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+        assert!(handle_request(cancel, "", &mut active, &mut calls, &updates).is_none());
+        assert!(active.is_empty());
+        assert!(calls.join_next().await.unwrap().unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn validates_tools_and_plugin_configurations() {
+        for value in [json!(true), json!(false), json!("audio.mp3")] {
+            let args = json!({"input":"a.wav", "save_audio":value, "format":"vtt", "language_codes":["en","es"]});
+            validate_arguments("transcribe_media", &args).unwrap();
+        }
+        for args in [
+            json!({"input":"a.wav", "concurrency":7}),
+            json!({"input":"a.wav", "speakers":[5]}),
+            json!({"input":"a.wav", "format":"png"}),
+            json!({"input":"a.wav", "unknown":"arg"}),
+        ] {
+            assert!(validate_arguments("transcribe_media", &args).is_err());
+        }
+        assert_eq!(MANIFEST["tools"].as_array().unwrap().len(), 4);
+        for tool in MANIFEST["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            assert!(include_str!("../../../docs/mcp.md").contains(name));
+            assert!(!tool["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .is_empty());
+        }
+        for manifest in [
+            include_str!("../../../plugins/claude/.mcp.json"),
+            include_str!("../../../plugins/openai/mcp.json"),
+            include_str!("../../../plugins/antigravity/mcp_config.json"),
+            include_str!("../../../plugins/hermes/mcp.json"),
+        ] {
+            let cfg: Value = serde_json::from_str(manifest).unwrap();
+            let server = cfg.pointer("/mcpServers/aurascribe").unwrap_or(&cfg);
+            assert_eq!(server["command"], "aurascribe");
+            assert_eq!(server["args"], json!(["mcp"]));
+            assert!(server.get("env").is_none());
+        }
     }
 }

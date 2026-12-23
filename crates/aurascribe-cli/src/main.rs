@@ -1,13 +1,15 @@
 mod mcp;
 
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use aurascribe_core::format::OutputFormat;
 use aurascribe_core::gemini::GeminiClient;
-use aurascribe_core::index::TranscriptIndex;
+use aurascribe_core::index::{SearchHit, TranscriptIndex};
 use aurascribe_core::media::detect_mime;
 use aurascribe_core::pipeline::{run_transcription_pipeline, PipelineConfig};
 use clap::{Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 
 #[derive(Parser)]
 #[command(
@@ -16,7 +18,7 @@ use std::path::PathBuf;
     about = "Fast audio and video transcription CLI and MCP server powered by Gemini Transcribe 1"
 )]
 struct Cli {
-    /// Gemini API key (reads GEMINI_API_KEY from environment by default)
+    /// Prefer GEMINI_API_KEY. A command-line key is visible in process lists and shell history.
     #[arg(long, env = "GEMINI_API_KEY", hide_env_values = true, global = true)]
     api_key: Option<String>,
 
@@ -59,27 +61,30 @@ enum Commands {
         /// Comma-separated speaker names for attribution and custom vocabulary
         #[arg(long, value_delimiter = ',')]
         speakers: Vec<String>,
+        /// Comma-separated BCP-47 language hints, e.g. en,es or en-US,fr-CA
+        #[arg(long, value_delimiter = ',', value_parser = language_code)]
+        language: Vec<String>,
         /// Optional path to newline-separated custom vocabulary terms (up to 1,000)
         #[arg(long)]
         vocab: Option<PathBuf>,
         /// Transcription mode: verbatim or smart
         #[arg(long, value_enum, default_value_t = TranscribeMode::Verbatim)]
         mode: TranscribeMode,
-        /// Output format: md, txt, json, srt
+        /// Output format: md, txt, json, srt, vtt
         #[arg(long, default_value = "md")]
         format: String,
         /// Include line-level timestamps (omitted by default for clean prose)
         #[arg(long)]
         timestamps: bool,
         /// Parallel chunk concurrency (1-6)
-        #[arg(long, default_value_t = 3)]
-        concurrency: usize,
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=6))]
+        concurrency: u8,
         /// Optional SQLite index path for 768-dim hybrid semantic search
         #[arg(long)]
         index: Option<PathBuf>,
         /// Embedding vector dimension (default 768; up to 1536)
-        #[arg(long, default_value_t = 768)]
-        embed_dim: usize,
+        #[arg(long, default_value_t = 768, value_parser = clap::value_parser!(u16).range(1..=1536))]
+        embed_dim: u16,
         /// Override Gemini transcription model
         #[arg(long, default_value = "gemini-transcribe-1")]
         model: String,
@@ -110,11 +115,183 @@ enum Commands {
         #[arg(long, default_value_t = 8)]
         top_k: usize,
         /// Output detail level: concise or detailed
-        #[arg(long, default_value = "concise")]
+        #[arg(long, default_value = "concise", value_parser = ["concise", "detailed"])]
         response_format: String,
+        /// Print a JSON array with doc_id, chunk, speaker, score, and snippet
+        #[arg(long)]
+        json: bool,
     },
     /// Start the embedded JSON-RPC 2.0 stdio MCP server
     Mcp,
+}
+
+fn language_code(input: &str) -> Result<String, String> {
+    let value = input.trim();
+    if value.split('-').all(|part| {
+        (1..=8).contains(&part.len()) && part.bytes().all(|c| c.is_ascii_alphanumeric())
+    }) && value
+        .split('-')
+        .next()
+        .unwrap_or_default()
+        .bytes()
+        .all(|c| c.is_ascii_alphabetic())
+    {
+        Ok(value.to_string())
+    } else {
+        Err("Expected a language code such as en or fr-CA".into())
+    }
+}
+
+fn normalize_list(values: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    values
+        .into_iter()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && seen.insert(v.to_lowercase()))
+        .collect()
+}
+
+fn gemini(key: String) -> Result<GeminiClient> {
+    ensure!(!key.trim().starts_with("${"), "Unexpanded GEMINI_API_KEY placeholder. Set GEMINI_API_KEY in the environment inherited by AuraScribe.");
+    GeminiClient::new(key)
+}
+
+async fn read_audio(input: &Path) -> Result<Vec<u8>> {
+    const LIMIT: u64 = 12 * 1024 * 1024;
+    let file = tokio::fs::File::open(input).await?;
+    let meta = file.metadata().await?;
+    ensure!(
+        meta.is_file() && meta.len() <= LIMIT,
+        "Analysis requires a regular audio file up to 12 MiB"
+    );
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).await?;
+    ensure!(bytes.len() as u64 <= LIMIT, "Analysis audio exceeds 12 MiB");
+    Ok(bytes)
+}
+
+async fn search(
+    index: &Path,
+    query: &str,
+    speaker: Option<&str>,
+    top_k: usize,
+    key: String,
+) -> Result<Vec<SearchHit>> {
+    ensure!(top_k > 0, "top_k must be positive");
+    let idx = TranscriptIndex::open_read_only(index)?;
+    let qvec = if key.trim().is_empty() {
+        None
+    } else if let Some(dim) = idx.embedding_dim()? {
+        let client = gemini(key)?;
+        match client.embed_texts(&[query.to_string()], dim).await {
+            Ok(mut vecs) if vecs.len() == 1 && vecs[0].len() == dim => vecs.pop(),
+            Ok(_) => anyhow::bail!("Expected one {dim}-dimensional query embedding"),
+            Err(err) => {
+                eprintln!("Warning: query embedding failed. Using keyword search. {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    idx.hybrid_search(query, qvec.as_deref(), speaker, top_k)
+}
+
+fn concise_hits(hits: &[SearchHit]) -> Vec<Value> {
+    hits.iter().map(|h| json!({
+        "doc_id": h.document_id, "chunk": h.chunk_index,
+        "speaker": h.speaker, "score": h.score,
+        "snippet": h.snippet.as_ref().unwrap_or(&h.content).chars().take(280).collect::<String>(),
+    })).collect()
+}
+
+enum Output {
+    Inline,
+    Directory(PathBuf),
+    File(PathBuf),
+}
+
+impl Output {
+    fn prepare(out: Option<PathBuf>, cfg: &PipelineConfig) -> Result<Self> {
+        let requested = out.unwrap_or_default();
+        if requested.as_os_str() == "-" {
+            return Ok(Self::Inline);
+        }
+        let directory = requested.as_os_str().is_empty()
+            || requested.is_dir()
+            || requested.as_os_str().as_encoded_bytes().ends_with(b"/");
+        let absolute = std::path::absolute(if requested.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &requested
+        })?;
+        let parent = if directory {
+            absolute.as_path()
+        } else {
+            absolute.parent().context("Invalid output path")?
+        };
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Cannot create {}", parent.display()))?;
+        tempfile::NamedTempFile::new_in(parent)
+            .context("Transcript destination is not writable")?;
+        if directory {
+            return Ok(Self::Directory(absolute));
+        }
+        ensure!(
+            !absolute.exists() || absolute.is_file(),
+            "Transcript destination must be a regular file"
+        );
+        for path in [
+            Some(Path::new(&cfg.input)),
+            cfg.index_db.as_deref(),
+            cfg.save_audio.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            ensure!(
+                std::path::absolute(path)? != absolute
+                    && !std::fs::canonicalize(path)
+                        .is_ok_and(|v| std::fs::canonicalize(&absolute).ok() == Some(v)),
+                "Choose separate input, audio, index and transcript paths"
+            );
+        }
+        Ok(Self::File(absolute))
+    }
+
+    fn path(&self, default_filename: &str) -> Option<PathBuf> {
+        match self {
+            Self::Inline => None,
+            Self::Directory(dir) => Some(dir.join(default_filename)),
+            Self::File(file) => Some(file.clone()),
+        }
+    }
+
+    fn automatic(&self) -> bool {
+        matches!(self, Self::Directory(_))
+    }
+}
+
+fn write_transcript(path: &Path, text: &str, automatic: bool) -> Result<()> {
+    use std::io::Write;
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(path.parent().context("Invalid transcript path")?)?;
+    tmp.write_all(text.as_bytes())?;
+    if automatic {
+        tmp.persist_noclobber(path).with_context(|| {
+            format!(
+                "Cannot create {}. Use an explicit output file to replace it.",
+                path.display()
+            )
+        })?;
+    } else {
+        tmp.persist(path)
+            .with_context(|| format!("Cannot save transcript to {}", path.display()))?;
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -127,6 +304,7 @@ async fn main() -> Result<()> {
             out,
             save_audio,
             speakers,
+            language,
             vocab,
             mode,
             format,
@@ -138,7 +316,7 @@ async fn main() -> Result<()> {
             title,
         } => {
             let key = cli.api_key.unwrap_or_default();
-            let client = GeminiClient::new(key)?;
+            let client = gemini(key)?;
             let mut vocab_terms = Vec::new();
             if let Some(vp) = vocab {
                 let txt = tokio::fs::read_to_string(&vp).await?;
@@ -151,33 +329,31 @@ async fn main() -> Result<()> {
             let cfg = PipelineConfig {
                 input,
                 title_override: title,
-                speakers,
+                speakers: normalize_list(speakers),
+                language_codes: normalize_list(language),
                 vocab: vocab_terms,
                 mode: mode_str(&mode).to_string(),
                 format: OutputFormat::parse(&format)?,
                 include_timestamps: timestamps,
-                concurrency,
+                concurrency: concurrency.into(),
                 index_db: index,
-                embed_dim,
+                embed_dim: embed_dim.into(),
                 model,
                 save_audio,
             };
+            let destination = Output::prepare(out, &cfg)?;
             let res = run_transcription_pipeline(&client, &cfg).await?;
-            let to_stdout = out.as_ref().map(|p| p.as_os_str() == "-").unwrap_or(false);
-            if to_stdout {
-                print!("{}", res.rendered);
-            } else {
-                let out_path = match out {
-                    Some(p) if p.is_dir() => p.join(&res.default_filename),
-                    Some(p) => p,
-                    None => PathBuf::from(&res.default_filename),
-                };
-                if let Some(parent) = out_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        tokio::fs::create_dir_all(parent).await?;
-                    }
+            for warning in &res.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            if let Some(out_path) = destination.path(&res.default_filename) {
+                if let Err(e) = write_transcript(&out_path, &res.rendered, destination.automatic())
+                {
+                    print!("{}", res.rendered);
+                    return Err(
+                        e.context("Transcript sent to stdout because the file could not be saved")
+                    );
                 }
-                tokio::fs::write(&out_path, &res.rendered).await?;
                 eprintln!(
                     "Wrote {} ({} words, {} merged turns from {} chunks)",
                     out_path.display(),
@@ -185,37 +361,65 @@ async fn main() -> Result<()> {
                     res.merged_turns,
                     res.chunks_processed
                 );
+            } else {
+                print!("{}", res.rendered);
             }
+            ensure!(
+                res.failed_parts.is_empty(),
+                "Incomplete transcript. Missing parts: {:?}",
+                res.failed_parts
+            );
             if let Some(ap) = &res.audio_path {
                 eprintln!("Saved MP3 audio to {}", ap.display());
             }
         }
-        Commands::Analyze { input, question, model } => {
+        Commands::Analyze {
+            input,
+            question,
+            model,
+        } => {
             let key = cli.api_key.unwrap_or_default();
-            let client = GeminiClient::new(key)?;
-            let bytes = tokio::fs::read(&input).await?;
+            let client = gemini(key)?;
+            let bytes = read_audio(&input).await?;
             let mime = detect_mime(&input);
-            let ans = client.analyze_audio(&bytes, mime, &question, &model).await?;
+            let ans = client
+                .analyze_audio(&bytes, mime, &question, &model)
+                .await?;
             println!("{ans}");
         }
-        Commands::Search { index, query, speaker, top_k, response_format } => {
-            let idx = TranscriptIndex::open_read_only(&index)?;
-            let key = cli.api_key.unwrap_or_default();
-            let qvec = if key.trim().is_empty() {
-                None
-            } else if let Some(dim) = idx.embedding_dim()? {
-                let client = GeminiClient::new(key)?;
-                client.embed_texts(&[query.to_string()], dim).await.ok().and_then(|v| v.into_iter().next())
-            } else {
-                None
-            };
-            let hits = idx.hybrid_search(&query, qvec.as_deref(), speaker.as_deref(), top_k)?;
-            if response_format == "detailed" {
+        Commands::Search {
+            index,
+            query,
+            speaker,
+            top_k,
+            response_format,
+            json,
+        } => {
+            let hits = search(
+                &index,
+                &query,
+                speaker.as_deref(),
+                top_k,
+                cli.api_key.unwrap_or_default(),
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string(&concise_hits(&hits))?);
+            } else if response_format == "detailed" {
                 println!("{}", serde_json::to_string_pretty(&hits)?);
             } else {
                 for h in hits {
-                    let snippet: String = h.content.chars().take(220).collect();
-                    println!("[doc:{} chunk:{} score:{:.3}] {}: {}", h.document_id, h.chunk_index, h.score, h.speaker, snippet);
+                    let snippet = h
+                        .snippet
+                        .as_ref()
+                        .unwrap_or(&h.content)
+                        .chars()
+                        .take(220)
+                        .collect::<String>();
+                    println!(
+                        "[doc:{} chunk:{} score:{:.3}] {}: {}",
+                        h.document_id, h.chunk_index, h.score, h.speaker, snippet
+                    );
                 }
             }
         }
@@ -252,7 +456,9 @@ mod tests {
     fn bare_save_audio_before_other_flag_parses() {
         let cmd = parse_transcribe(&["in.mp4", "--save-audio", "--out", "x.md"]);
         match cmd {
-            Commands::Transcribe { save_audio, out, .. } => {
+            Commands::Transcribe {
+                save_audio, out, ..
+            } => {
                 assert_eq!(save_audio, Some(PathBuf::from("")));
                 assert_eq!(out.unwrap().to_str().unwrap(), "x.md");
             }
@@ -289,5 +495,99 @@ mod tests {
             Commands::Transcribe { mode, .. } => assert_eq!(mode_str(&mode), "verbatim"),
             _ => panic!("expected transcribe"),
         }
+    }
+
+    #[test]
+    fn checks_concurrency_before_continuing_and_trims_hints() {
+        for bad in ["0", "7", "-1"] {
+            assert!(Cli::try_parse_from([
+                "aurascribe",
+                "transcribe",
+                "a.wav",
+                "--concurrency",
+                bad
+            ])
+            .is_err());
+        }
+        let Commands::Transcribe {
+            language, speakers, ..
+        } = parse_transcribe(&[
+            "a.wav",
+            "--language",
+            "en, fr-CA",
+            "--speakers",
+            "A, B, a, ",
+        ])
+        else {
+            panic!("expected transcribe");
+        };
+        assert_eq!(language, ["en", "fr-CA"]);
+        assert_eq!(normalize_list(speakers), ["A", "B"]);
+        assert!(gemini("${GEMINI_API_KEY}".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn json_search_is_machine_readable_without_a_key() {
+        use aurascribe_core::format::Turn;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut idx = TranscriptIndex::open(tmp.path()).unwrap();
+        let turn = Turn {
+            speaker: "Guest".into(),
+            text: "Let's discuss timing.".into(),
+            start: None,
+            end: None,
+        };
+        idx.insert_document("Interview", "a.wav", "model", &[turn], None)
+            .unwrap();
+        let command = Cli::try_parse_from(["aurascribe", "search", "a.db", "timing", "--json"])
+            .unwrap()
+            .command;
+        assert!(matches!(command, Commands::Search { json: true, .. }));
+        let hits = search(tmp.path(), "timing", None, 5, String::new())
+            .await
+            .unwrap();
+        let values = concise_hits(&hits);
+        assert_eq!(values[0]["doc_id"], 1);
+        assert_eq!(values[0]["chunk"], 0);
+        assert_eq!(values[0]["speaker"], "Guest");
+        assert!(values[0]["score"].is_number());
+        assert!(values[0]["snippet"].as_str().unwrap().contains("timing"));
+    }
+
+    #[test]
+    fn output_paths_preflight_and_automatic_names_do_not_clobber_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = PipelineConfig {
+            input: "a.wav".into(),
+            title_override: None,
+            speakers: vec![],
+            vocab: vec![],
+            language_codes: vec![],
+            mode: "verbatim".into(),
+            format: OutputFormat::Markdown,
+            include_timestamps: false,
+            concurrency: 3,
+            index_db: None,
+            embed_dim: 768,
+            model: "m".into(),
+            save_audio: None,
+        };
+        let default = Output::prepare(None, &cfg)
+            .unwrap()
+            .path("Transcript.md")
+            .unwrap();
+        assert!(default.is_absolute() && default.ends_with("Transcript.md"));
+        let dir = Output::prepare(Some(tmp.path().join("nested/")), &cfg).unwrap();
+        let path = dir.path("Transcript.md").unwrap();
+        assert_eq!(path, tmp.path().join("nested/Transcript.md"));
+        write_transcript(&path, "first", dir.automatic()).unwrap();
+        assert!(write_transcript(&path, "replace", dir.automatic()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        assert!(Output::prepare(Some(path.join("child.md")), &cfg).is_err());
+        assert!(Output::prepare(Some("a.wav".into()), &cfg).is_err());
+        assert!(Output::prepare(Some("-".into()), &cfg)
+            .unwrap()
+            .path("ignored")
+            .is_none());
     }
 }
