@@ -3,6 +3,7 @@
 
 const { spawnSync } = require("child_process");
 const fs = require("fs");
+const { createHash } = require("node:crypto");
 const os = require("os");
 const path = require("path");
 const pkg = require("../package.json");
@@ -18,9 +19,9 @@ function resolveTarget() {
     "linux-arm64": "aarch64-unknown-linux-gnu",
   };
   const target = map[key];
-  if (!target) {
+  if (!target || (process.platform === "linux" && !process.report.getReport().header.glibcVersionRuntime)) {
     process.stderr.write(
-      `Unsupported platform ${key}. Install from source with: cargo install --git https://github.com/${REPO} aurascribe-cli\n`
+      `No prebuilt binary for ${key} (Linux requires glibc). Install from source with: cargo install --git https://github.com/${REPO} aurascribe-cli\n`
     );
     process.exit(1);
   }
@@ -39,51 +40,50 @@ async function downloadBinary(version, binPath) {
   const dir = path.dirname(binPath);
   fs.mkdirSync(dir, { recursive: true });
 
-  const tgzPath = path.join(dir, `aurascribe-${target}.${process.pid}.tar.gz`);
-  process.stderr.write(`Downloading aurascribe v${version} (${target})...\n`);
-
-  const res = await fetch(url, { redirect: "follow" });
-  if (!res.ok) {
-    throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
-  }
-  const buf = Buffer.from(await res.arrayBuffer());
-  fs.writeFileSync(tgzPath, buf);
-
-  const untar = spawnSync("tar", ["-xzf", tgzPath, "-C", dir], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const staging = fs.mkdtempSync(path.join(dir, ".download-"));
   try {
-    fs.unlinkSync(tgzPath);
-  } catch (_) {}
-
-  if (untar.status !== 0) {
-    throw new Error(
-      `Failed to extract aurascribe tarball: ${untar.stderr?.toString() || ""}`
+    const archive = path.join(staging, "release.tar.gz");
+    process.stderr.write(`Downloading aurascribe v${version} (${target})...\n`);
+    const [response, checksum] = await Promise.all(
+      [url, url + ".sha256"].map(async (asset) => {
+        const res = await fetch(asset, { signal: AbortSignal.timeout(120000) });
+        if (!res.ok) throw new Error(`Failed to download ${asset}: HTTP ${res.status}`);
+        return res;
+      })
     );
+    const data = Buffer.from(await response.arrayBuffer());
+    const expected = (await checksum.text()).trim().split(/\s+/)[0];
+    if (createHash("sha256").update(data).digest("hex") !== expected) {
+      throw new Error(`Checksum mismatch for ${url}`);
+    }
+    fs.writeFileSync(archive, data);
+    const untar = spawnSync("tar", ["-xzf", archive, "-C", staging, "aurascribe"]);
+    if (untar.error) throw untar.error;
+    if (untar.status !== 0) throw new Error(`tar: ${untar.stderr}`);
+    const executable = path.join(staging, "aurascribe");
+    fs.chmodSync(executable, 0o755);
+    fs.renameSync(executable, binPath);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
   }
-  fs.chmodSync(binPath, 0o755);
 }
 
 async function main() {
-  let binPath = process.env.AURASCRIBE_BIN;
-  if (!binPath) {
-    binPath = path.join(getCacheDir(pkg.version), "aurascribe");
-    if (!fs.existsSync(binPath)) {
-      await downloadBinary(pkg.version, binPath);
-    }
+  const override = process.env.AURASCRIBE_BIN;
+  const binPath = override || path.join(getCacheDir(pkg.version), "aurascribe");
+  const launch = () => spawnSync(binPath, process.argv.slice(2), { stdio: "inherit" });
+  if (!override && !fs.existsSync(binPath)) await downloadBinary(pkg.version, binPath);
+  let result = launch();
+  if (!override && ["ENOEXEC", "EACCES"].includes(result.error?.code)) {
+    await downloadBinary(pkg.version, binPath);
+    result = launch();
   }
-
-  const result = spawnSync(binPath, process.argv.slice(2), {
-    stdio: "inherit",
-  });
-  if (result.error) {
-    process.stderr.write(`Failed to launch aurascribe: ${result.error.message}\n`);
-    process.exit(1);
-  }
-  process.exit(result.status ?? 1);
+  if (result.error) throw result.error;
+  process.exitCode = result.status ?? 1;
 }
 
-main().catch((err) => {
+module.exports = { downloadBinary, getCacheDir };
+if (require.main === module) main().catch((err) => {
   process.stderr.write(`aurascribe launcher error: ${err.message}\n`);
-  process.exit(1);
+  process.exitCode = 1;
 });

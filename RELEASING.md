@@ -1,13 +1,7 @@
 # Releasing AuraScribe
 
-Our own tools and concepts are named with the `aun-` prefix; internal names never ship.
-
-## Steps
-
-1. Update the workspace version in `Cargo.toml`, `package.json`, plugin manifests in `plugins/`, and `CHANGELOG.md`.
-2. Run `cargo test --workspace` and verify `README.md`, `llms.txt`, and plugin schemas match the CLI.
-3. Merge to `main` and wait for CI (`CI` workflow) to pass.
-4. Push an annotated version tag (`git tag -a vX.Y.Z -m "AuraScribe vX.Y.Z" && git push origin vX.Y.Z`).
-5. Verify the `Release` workflow publishes all four tarballs (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) to GitHub Releases.
-
-6. Verify `npm view aurascribe version` prints `X.Y.Z` after the `npm-publish` OIDC job completes.
+1. Choose an unused version. Update the workspace version in `Cargo.toml`, both workspace entries in `Cargo.lock`, `package.json`, and the Claude and Antigravity manifests together. Update `CHANGELOG.md` and the Action example in `README.md`.
+2. Check the locked workspace on the minimum and stable Rust toolchains. Run `cargo test --workspace --locked` and `node --test scripts/launcher.test.cjs`. Check the README examples, plugin schemas and `llms.txt` against the CLI.
+3. Merge the PR with green checks. A push to main starts the Release workflow. It creates the version tag, or bumps the patch version if already taken. Use `[skip release]` in the merge subject when staging changes that belong to the next release. Let the workflow tag the commit once.
+4. Verify the two macOS and two Linux tarballs (ARM64 and x86-64), their SHA-256 files and matching `aurascribe --version` output. After the latest marker moves, check the OIDC publish job, `npm view aurascribe version` and `npx --yes aurascribe@X.Y.Z --version`.
+5. Generate the optional Homebrew formula with `bash scripts/homebrew-formula.sh vX.Y.Z` after the checksum files are available. Its maintainer can audit and test it in their tap.

@@ -1,9 +1,22 @@
-use anyhow::{anyhow, Context, Result};
-use regex::Regex;
-use reqwest::Client;
-use serde_json::Value;
+use anyhow::{bail, ensure, Context, Result};
+use reqwest::{Client, Url};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use tempfile::{NamedTempFile, TempPath};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub(crate) const MAX_INLINE_BYTES: u64 = 12 * 1024 * 1024;
+const CHUNK_SECS: u64 = 840;
+// Bound both direct responses and yt-dlp output, even without a Content-Length.
+const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const SNIFF_BYTES: usize = 4096;
+const FEED_ERROR: &str =
+    "RSS and Atom feeds contain multiple episodes. Pass a single episode's direct audio enclosure URL.";
+const PLAYLIST_ERROR: &str =
+    "Playlists are unsupported. Pass a single recording URL or a local audio/video file.";
 
 #[derive(Debug, Clone)]
 pub struct ResolvedSource {
@@ -13,354 +26,607 @@ pub struct ResolvedSource {
     pub mime_type: String,
 }
 
-pub fn detect_mime(path: &Path) -> &'static str {
-    match path
-        .extension()
+fn extension(path: &Path) -> String {
+    path.extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
-        .to_lowercase()
-        .as_str()
-    {
+        .to_ascii_lowercase()
+}
+
+pub fn detect_mime(path: &Path) -> &'static str {
+    match extension(path).as_str() {
         "mp3" => "audio/mp3",
         "wav" => "audio/wav",
-        "m4a" | "mp4" | "m4v" => "audio/mp4",
+        "m4a" => "audio/mp4",
         "aac" => "audio/aac",
         "flac" => "audio/flac",
         "ogg" | "opus" => "audio/ogg",
-        "webm" => "audio/webm",
         "aiff" | "aif" => "audio/aiff",
-        _ => "audio/mp3",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        _ => "application/octet-stream",
     }
 }
 
+fn check_extension(path: &Path) -> Result<()> {
+    match extension(path).as_str() {
+        "rss" | "atom" | "xml" | "opml" => bail!(FEED_ERROR),
+        "m3u" | "m3u8" | "pls" | "asx" | "xspf" | "mpd" | "ffconcat" | "smil" => {
+            bail!(PLAYLIST_ERROR)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn is_platform(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or("").trim_end_matches('.');
+    [
+        "youtube.com",
+        "youtube-nocookie.com",
+        "youtu.be",
+        "loom.com",
+        "vimeo.com",
+        "twitch.tv",
+        "tiktok.com",
+        "instagram.com",
+        "x.com",
+        "twitter.com",
+    ]
+    .iter()
+    .any(|domain| {
+        host.strip_suffix(domain)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+    })
+}
+
+fn check_url(url: &Url) -> Result<()> {
+    ensure!(
+        matches!(url.scheme(), "http" | "https") && url.host().is_some(),
+        "Expected an HTTP(S) media URL or local file"
+    );
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "Remove embedded credentials from the URL or download the recording locally"
+    );
+    let path = Path::new(url.path());
+    check_extension(path)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "feed" | "rss" | "atom" => bail!(FEED_ERROR),
+        "playlist" => bail!(PLAYLIST_ERROR),
+        "watch"
+            if is_platform(url)
+                && url.query_pairs().any(|(k, _)| k == "list")
+                && !url.query_pairs().any(|(k, v)| k == "v" && !v.is_empty()) =>
+        {
+            bail!(PLAYLIST_ERROR)
+        }
+        _ => Ok(()),
+    }
+}
+
+// Sniff a bounded prefix too, since some CDNs return generic or incorrect types.
+fn is_html(content_type: &str, prefix: &[u8]) -> Result<bool> {
+    let text = String::from_utf8_lossy(prefix);
+    let text = text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .to_ascii_lowercase();
+    if matches!(
+        content_type,
+        "application/rss+xml"
+            | "application/atom+xml"
+            | "application/rdf+xml"
+            | "application/feed+json"
+            | "text/xml"
+            | "application/xml"
+    ) || text.starts_with("<rss")
+        || text.starts_with("<feed")
+        || text.starts_with("<rdf:rdf")
+        || (text.starts_with('<') && (text.contains("<rss") || text.contains("<feed")))
+    {
+        bail!(FEED_ERROR);
+    }
+    if matches!(
+        content_type,
+        "application/vnd.apple.mpegurl"
+            | "application/x-mpegurl"
+            | "audio/mpegurl"
+            | "audio/x-mpegurl"
+            | "application/dash+xml"
+            | "audio/x-scpls"
+    ) || text.starts_with("#extm3u")
+        || text.starts_with("[playlist]")
+        || text.starts_with("ffconcat version")
+        || (text.starts_with('<') && (text.contains("<mpd") || text.contains("<playlist")))
+    {
+        bail!(PLAYLIST_ERROR);
+    }
+    Ok(
+        matches!(content_type, "text/html" | "application/xhtml+xml")
+            || text.starts_with("<!doctype html")
+            || text.starts_with("<html")
+            || (text.starts_with('<') && text.contains("<html")),
+    )
+}
+
+fn check_local(path: &Path) -> Result<()> {
+    use std::io::Read;
+    check_extension(path)?;
+    ensure!(
+        path.is_file(),
+        "Input file not found or not a regular file: {}",
+        path.display()
+    );
+    let mut prefix = Vec::new();
+    std::fs::File::open(path)?
+        .take(SNIFF_BYTES as u64)
+        .read_to_end(&mut prefix)?;
+    ensure!(!prefix.is_empty(), "Expected a nonempty media file");
+    ensure!(
+        !is_html("", &prefix)?,
+        "Pass the web page URL or a downloaded media file instead of local HTML"
+    );
+    Ok(())
+}
+
 pub async fn resolve_input(input: &str, work_dir: &Path) -> Result<ResolvedSource> {
-    if input.starts_with("http://") || input.starts_with("https://") {
-        let client = Client::builder().user_agent("aurascribe/0.1.0").build()?;
-
-        // 1. X Space URL (supports both 13-char and 14-char Space IDs + auto roster)
-        let space_re = Regex::new(r"(?:x\.com|twitter\.com)/i/spaces/([0-9a-zA-Z]{13,16})").unwrap();
-        if let Some(caps) = space_re.captures(input) {
-            return resolve_x_space(&client, &caps[1], work_dir).await;
-        }
-
-        // 2. YouTube / Loom / Vimeo / Zoom recording / X video / 1000+ sites via yt-dlp when available
-        let is_platform_url = [
-            "youtube.com", "youtu.be", "loom.com", "vimeo.com",
-            "twitch.tv", "tiktok.com", "instagram.com", "x.com/", "twitter.com/",
-        ]
-        .iter()
-        .any(|host| input.contains(host));
-
-        if is_platform_url {
-            return resolve_with_ytdlp(input, work_dir);
-        }
-
-        // 3. Direct audio/video URL (Podcast MP3 enclosure, CDN link, direct file)
-        let resp = client.get(input).send().await?.error_for_status()?;
-        let bytes = resp.bytes().await?;
-        let ext = input
-            .split('?')
-            .next()
-            .unwrap_or(input)
-            .rsplit('.')
-            .next()
-            .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-            .unwrap_or("mp3");
-        let dest = work_dir.join(format!("source.{ext}"));
-        std::fs::write(&dest, &bytes)?;
-        let title = input
-            .rsplit('/')
-            .next()
-            .unwrap_or("Remote Audio")
-            .split('?')
-            .next()
-            .unwrap_or("Remote Audio")
-            .to_string();
-        let mime = detect_mime(&dest).to_string();
-        return Ok(ResolvedSource {
-            local_audio_path: dest,
-            title,
-            candidate_speakers: Vec::new(),
-            mime_type: mime,
-        });
+    if input.contains("://") {
+        let url = Url::parse(input.trim()).context("Invalid media URL")?;
+        let client = media_client().build()?;
+        // One deadline for the full chain, including any handoff to yt-dlp.
+        return tokio::time::timeout(DOWNLOAD_TIMEOUT, resolve_remote(&client, &url, work_dir))
+            .await
+            .context("Timed out downloading media")?;
     }
 
     let path = PathBuf::from(input);
-    if !path.exists() {
-        return Err(anyhow!("Input file not found: {input}"));
-    }
+    check_local(&path)?;
     let title = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Transcript")
         .to_string();
-    let mime = detect_mime(&path).to_string();
     Ok(ResolvedSource {
+        mime_type: detect_mime(&path).into(),
         local_audio_path: path,
         title,
         candidate_speakers: Vec::new(),
-        mime_type: mime,
     })
 }
 
-fn resolve_with_ytdlp(url: &str, work_dir: &Path) -> Result<ResolvedSource> {
-    let title_out = Command::new("yt-dlp")
-        .args(["--no-warnings", "--skip-download", "--print", "%(title)s", url])
-        .output()
-        .context("yt-dlp is required to ingest YouTube, Loom, Vimeo, and video platform URLs")?;
-    let title = String::from_utf8_lossy(&title_out.stdout)
-        .lines()
-        .next()
-        .unwrap_or("Video Transcript")
-        .trim()
-        .to_string();
+// A partial download is removed on failure or cancellation. Only persist a
+// complete, nonempty file, using a generated name unrelated to the source URL.
+struct Download {
+    file: tokio::fs::File,
+    path: TempPath,
+    bytes: u64,
+    limit: u64,
+}
 
-    let out_path = work_dir.join("ytdlp_audio.m4a");
-    let st = Command::new("yt-dlp")
-        .args([
-            "-q",
-            "--no-warnings",
-            "-f",
-            "ba[ext=m4a]/ba",
-            "--extract-audio",
-            "--audio-format",
-            "m4a",
-            "-o",
-        ])
-        .arg(&out_path)
-        .arg(url)
-        .status()
-        .context("Failed to execute yt-dlp")?;
-
-    if !st.success() || !out_path.exists() {
-        return Err(anyhow!(
-            "yt-dlp could not download audio from {url}. For sign-in gated videos, download locally or pass cookies to yt-dlp."
-        ));
+impl Download {
+    fn new(work_dir: &Path, limit: u64) -> Result<Self> {
+        let (file, path) = NamedTempFile::new_in(work_dir)?.into_parts();
+        Ok(Self {
+            file: file.into(),
+            path,
+            bytes: 0,
+            limit,
+        })
     }
 
-    Ok(ResolvedSource {
-        local_audio_path: out_path,
-        title: if title.is_empty() { "Video Transcript".into() } else { title },
-        candidate_speakers: Vec::new(),
-        mime_type: "audio/mp4".to_string(),
-    })
+    async fn write(&mut self, data: &[u8]) -> Result<()> {
+        ensure!(
+            data.len() as u64 <= self.limit - self.bytes,
+            "Media download exceeds the {} byte limit. Download the file locally.",
+            self.limit
+        );
+        self.file.write_all(data).await?;
+        self.bytes += data.len() as u64;
+        Ok(())
+    }
+
+    async fn finish(mut self, title: String, ext: &str) -> Result<ResolvedSource> {
+        ensure!(self.bytes > 0, "Media download was empty");
+        self.file.flush().await?;
+        drop(self.file);
+        let ext = if ext.len() <= 5
+            && !ext.is_empty()
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            ext
+        } else {
+            "media"
+        };
+        let path = self.path.with_extension(ext);
+        self.path.persist_noclobber(&path)?;
+        Ok(ResolvedSource {
+            mime_type: detect_mime(&path).into(),
+            local_audio_path: path,
+            title,
+            candidate_speakers: Vec::new(),
+        })
+    }
 }
 
-async fn resolve_x_space(client: &Client, space_id: &str, work_dir: &Path) -> Result<ResolvedSource> {
-    const BEARER: &str = "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
-    let guest: Value = client
-        .post("https://api.x.com/1.1/guest/activate.json")
-        .header("Authorization", BEARER)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let guest_token = guest["guest_token"]
-        .as_str()
-        .ok_or_else(|| anyhow!("Missing X guest token"))?;
+fn download_extension(path: &Path, content_type: &str) -> String {
+    match content_type {
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "audio/aac" => "aac",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/flac" => "flac",
+        "audio/ogg" | "audio/opus" => "ogg",
+        "audio/aiff" | "audio/x-aiff" => "aiff",
+        "video/mp4" => "mp4",
+        "video/webm" | "audio/webm" => "webm",
+        _ if content_type.starts_with("video/") => "video",
+        _ if detect_mime(path) != "application/octet-stream" => return extension(path),
+        _ => "media",
+    }
+    .into()
+}
 
-    let variables = serde_json::json!({
-        "id": space_id,
-        "isMetatagsQuery": false,
-        "withDownvotePerspective": false,
-        "withReactionsMetadata": false,
-        "withReactionsPerspective": false,
-        "withReplays": true,
-        "withSuperFollowsUserFields": true,
-        "withSuperFollowsTweetFields": true
-    });
-    let features = serde_json::json!({
-        "dont_mention_me_view_api_enabled": true,
-        "interactive_text_enabled": true,
-        "responsive_web_edit_tweet_api_enabled": true,
-        "responsive_web_enhance_cards_enabled": true,
-        "responsive_web_uc_gql_enabled": true,
-        "spaces_2022_h2_clipping": true,
-        "spaces_2022_h2_spaces_communities": false,
-        "standardized_nudges_misinfo": true,
-        "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": false,
-        "vibe_api_enabled": true
-    });
+fn media_client() -> reqwest::ClientBuilder {
+    Client::builder()
+        .user_agent(concat!("aurascribe/", env!("CARGO_PKG_VERSION")))
+        .referer(false)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(IDLE_TIMEOUT)
+        .timeout(DOWNLOAD_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+}
 
-    let space_data: Value = client
-        .get("https://x.com/i/api/graphql/HPEisOmj1epUNLCWTYhUWw/AudioSpaceById")
-        .header("Authorization", BEARER)
-        .header("x-guest-token", guest_token)
-        .header("Referer", "https://x.com/")
-        .query(&[
-            ("variables", variables.to_string()),
-            ("features", features.to_string()),
-        ])
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
-    let audio_space = &space_data["data"]["audioSpace"];
-    let title = audio_space["metadata"]["title"]
-        .as_str()
-        .unwrap_or("X Space")
-        .to_string();
-    let media_key = audio_space["metadata"]["media_key"]
-        .as_str()
-        .ok_or_else(|| anyhow!("X Space {space_id} has no replay media_key"))?;
-
-    let mut speakers = Vec::new();
-    for role in ["admins", "speakers"] {
-        if let Some(arr) = audio_space["participants"][role].as_array() {
-            for p in arr {
-                if let Some(name) = p["display_name"].as_str() {
-                    if let Some(handle) = p["twitter_screen_name"].as_str() {
-                        speakers.push(format!("{name} (@{handle})"));
-                    } else {
-                        speakers.push(name.to_string());
-                    }
-                }
+async fn resolve_remote(
+    client: &Client,
+    original: &Url,
+    work_dir: &Path,
+) -> Result<ResolvedSource> {
+    let mut url = original.clone();
+    let mut redirects = 0;
+    let mut response = loop {
+        // Check the actual destination at every hop, before sending a request.
+        check_url(&url)?;
+        if is_platform(&url) {
+            return resolve_with_ytdlp(&url, work_dir).await;
+        }
+        let response = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            break response;
+        }
+        ensure!(redirects < 10, "Too many media download redirects");
+        redirects += 1;
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .context("Missing or invalid media redirect location")?;
+        url = url.join(location).context("Invalid media redirect URL")?;
+    };
+    ensure!(
+        response.status().is_success(),
+        "Media download returned HTTP {}",
+        response.status()
+    );
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if is_html(&content_type, &[])? {
+        drop(response);
+        return resolve_with_ytdlp(&url, work_dir).await;
+    }
+    ensure!(
+        response.content_length().unwrap_or(0) <= MAX_DOWNLOAD_BYTES,
+        "Media download exceeds the {MAX_DOWNLOAD_BYTES} byte limit. Download the file locally."
+    );
+    let ext = download_extension(Path::new(response.url().path()), &content_type);
+    let mut download = Download::new(work_dir, MAX_DOWNLOAD_BYTES)?;
+    let mut prefix = Vec::with_capacity(SNIFF_BYTES);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        if prefix.len() < SNIFF_BYTES {
+            prefix.extend_from_slice(&chunk[..chunk.len().min(SNIFF_BYTES - prefix.len())]);
+            if is_html("", &prefix)? {
+                drop(response);
+                drop(download);
+                return resolve_with_ytdlp(&url, work_dir).await;
             }
         }
+        download.write(&chunk).await?;
     }
+    let title = original
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Remote Audio");
+    download.finish(title.to_owned(), &ext).await
+}
 
-    let stream: Value = client
-        .get(format!(
-            "https://x.com/i/api/1.1/live_video_stream/status/{media_key}?client=web&use_syndication_guest_id=false&cookie_set_host=x.com"
-        ))
-        .header("Authorization", BEARER)
-        .header("x-guest-token", guest_token)
-        .header("Referer", "https://x.com/")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+fn ytdlp_command(work_dir: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("yt-dlp");
+    command
+        .current_dir(work_dir)
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .args([
+            "--ignore-config",
+            "--no-cache-dir",
+            "--no-playlist",
+            "--playlist-items",
+            "1",
+            "--quiet",
+            "--no-warnings",
+            "--no-simulate",
+            "--socket-timeout",
+            &IDLE_TIMEOUT.as_secs().to_string(),
+            "--max-filesize",
+            &MAX_DOWNLOAD_BYTES.to_string(),
+            "--format",
+            "ba[ext=m4a]/ba/b",
+            "--print-to-file",
+            r#"before_dl:{"title":%(title)j,"ext":%(ext)j}"#,
+            "item.json",
+            "--output",
+            "-",
+            "--batch-file",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // Extractor diagnostics can contain signed URLs or cookies.
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
 
-    let m3u8 = stream["source"]["location"]
+async fn resolve_with_ytdlp(url: &Url, work_dir: &Path) -> Result<ResolvedSource> {
+    let metadata = tempfile::tempdir_in(work_dir)?;
+    let mut child = ytdlp_command(metadata.path())
+        .spawn()
+        .context("yt-dlp is required for web pages, X Spaces and video platform URLs")?;
+    // Pass the URL via stdin so signed links do not appear in the process list.
+    let mut stdin = child.stdin.take().context("Missing yt-dlp stdin")?;
+    stdin.write_all(url.as_str().as_bytes()).await?;
+    stdin.write_all(b"\n").await?;
+    drop(stdin);
+
+    let mut download = Download::new(work_dir, MAX_DOWNLOAD_BYTES)?;
+    let mut stdout = child.stdout.take().context("Missing yt-dlp stdout")?;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let count = stdout.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        download.write(&buffer[..count]).await?;
+    }
+    let status = child.wait().await?;
+    ensure!(
+        status.success(),
+        "yt-dlp failed ({status}). Check replay access or download a single recording locally."
+    );
+
+    // One JSON object from the very same selection as the streamed bytes.
+    // Multiple items, skipped downloads and malformed metadata must fail.
+    let item = tokio::fs::read(metadata.path().join("item.json"))
+        .await
+        .context("yt-dlp did not select a recording within the download limit")?;
+    #[derive(serde::Deserialize)]
+    struct Item {
+        title: String,
+        ext: String,
+    }
+    let item: Item = serde_json::from_slice(&item).context("Expected one recording from yt-dlp")?;
+    let title = item.title.trim();
+    let title = if title.is_empty() || title.contains("://") {
+        "Video Transcript"
+    } else {
+        title
+    };
+    download.finish(title.to_owned(), &item.ext).await
+}
+
+// Only open local files with self-contained media demuxers. A renamed HLS,
+// DASH, concat or image sequence must not be able to open additional inputs.
+const LOCAL_FORMATS: &str = concat!(
+    "aac,ac3,aiff,amr,amrnb,amrwb,ape,asf,au,avi,caf,dsf,dts,dv,eac3,flac,flv,",
+    "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mp3,mpeg,mpegts,mxf,ogg,tta,w64,wav,wtv,wv"
+);
+
+fn local_command(tool: &str, path: &Path) -> Result<Command> {
+    let mut cmd = Command::new(tool);
+    cmd.env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .args(["-hide_banner", "-loglevel", "error"]);
+    if tool == "ffmpeg" {
+        cmd.args(["-nostdin", "-y"]);
+    }
+    cmd.args([
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        LOCAL_FORMATS,
+        "-i",
+    ])
+    .arg(path.canonicalize()?);
+    Ok(cmd)
+}
+
+#[derive(Default)]
+struct Probe {
+    duration: Option<f64>,
+    audio_only: bool,
+    matches_extension: Option<bool>,
+}
+
+fn probe_media(input: &Path) -> Result<Probe> {
+    let result = local_command("ffprobe", input)?
+        .args([
+            "-show_entries",
+            "format=duration,format_name:stream=codec_type",
+            "-of",
+            "json",
+        ])
+        .output();
+    let output = match result {
+        Ok(out) if out.status.success() => out,
+        // Missing/unknown duration must take the segmenting path too.
+        Ok(_) => return Ok(Probe::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Probe::default()),
+        Err(e) => return Err(e).context("Failed to run ffprobe"),
+    };
+    let probe: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("Invalid ffprobe response")?;
+    let duration = probe["format"]["duration"]
         .as_str()
-        .ok_or_else(|| anyhow!("No HLS replay URL returned for X Space {space_id}"))?;
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0);
+    let audio_only = probe["streams"].as_array().is_some_and(|streams| {
+        !streams.is_empty() && streams.iter().all(|s| s["codec_type"] == "audio")
+    });
+    // A server's Content-Type or a local filename can disagree with the
+    // container. ffprobe reports all aliases for the detected demuxer.
+    let ext = extension(input);
+    let expected = match ext.as_str() {
+        "opus" => "ogg",
+        "aif" => "aiff",
+        other => other,
+    };
+    let matches_extension = probe["format"]["format_name"]
+        .as_str()
+        .map(|formats| formats.split(',').any(|name| name == expected));
+    Ok(Probe {
+        duration,
+        audio_only,
+        matches_extension,
+    })
+}
 
-    let out_m4a = work_dir.join("space.m4a");
-    let st = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i", m3u8, "-vn", "-c:a", "copy"])
-        .arg(&out_m4a)
-        .status()
-        .context("ffmpeg is required to download X Space HLS audio")?;
-    if !st.success() {
-        return Err(anyhow!("ffmpeg failed to capture X Space stream"));
+fn chunk_output(command: &mut Command, duration: Option<f64>) {
+    let count = duration.map(|s| (s / CHUNK_SECS as f64).ceil() as u64);
+    if count == Some(1) {
+        command.arg("chunk_000000.mp3");
+        return;
     }
 
-    Ok(ResolvedSource {
-        local_audio_path: out_m4a,
-        title,
-        candidate_speakers: speakers,
-        mime_type: "audio/mp4".to_string(),
-    })
+    command.args(["-f", "segment", "-reset_timestamps", "1"]);
+    // Cut strictly inside the recording. A cut at the duration itself can
+    // produce an extra MP3 containing just the encoder delay. Bound the size
+    // of the argument even when the file reports a wildly inaccurate length.
+    if let Some(n @ 2..=1024) = count {
+        let cuts = (1..n)
+            .map(|i| (i * CHUNK_SECS).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        command.args(["-segment_times", &cuts]);
+    } else {
+        command.args(["-segment_time", &CHUNK_SECS.to_string()]);
+    }
+    command.arg("chunk_%06d.mp3");
 }
 
 pub fn prepare_chunks(input: &Path, work_dir: &Path) -> Result<Vec<(PathBuf, String)>> {
-    let meta = std::fs::metadata(input)?;
-    let ext = input
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let is_video = matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v");
-
-    if !is_video && meta.len() <= 12 * 1024 * 1024 {
-        return Ok(vec![(input.to_path_buf(), detect_mime(input).to_string())]);
+    check_local(input)?;
+    let probe = probe_media(input)?;
+    let short = probe.duration.is_some_and(|s| s <= CHUNK_SECS as f64);
+    let mime = detect_mime(input);
+    if short
+        && probe.audio_only
+        && probe.matches_extension == Some(true)
+        && mime.starts_with("audio/")
+        && input.metadata()?.len() <= MAX_INLINE_BYTES
+    {
+        return Ok(vec![(input.to_path_buf(), mime.into())]);
     }
 
-    let chunk_dir = work_dir.join("chunks");
-    std::fs::create_dir_all(&chunk_dir)?;
-    let pattern = chunk_dir.join("chunk_%03d.mp3");
-    let st = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(input)
-        .args([
-            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
-            "-f", "segment", "-segment_time", "840",
-            "-reset_timestamps", "1",
-        ])
-        .arg(&pattern)
-        .status()
-        .context("ffmpeg is required for video audio extraction or >14m chunking")?;
-
-    if !st.success() {
-        return Err(anyhow!("ffmpeg failed while chunking {}", input.display()));
+    // Isolate each invocation so leftover files cannot become extra chunks.
+    let chunk_dir = tempfile::Builder::new()
+        .prefix("chunks-")
+        .tempdir_in(work_dir)?;
+    let mut command = local_command("ffmpeg", input)?;
+    command.current_dir(chunk_dir.path()).args([
+        "-map",
+        "0:a:0",
+        "-map_metadata",
+        "-1",
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-b:a",
+        "48k",
+    ]);
+    chunk_output(&mut command, probe.duration);
+    let status = command.status()
+        .context("ffmpeg is required for video, unknown formats, long recordings or unavailable ffprobe duration")?;
+    ensure!(
+        status.success(),
+        "ffmpeg failed to extract audio ({status}). Supply one supported local recording."
+    );
+    let mut chunks = Vec::new();
+    for entry in std::fs::read_dir(chunk_dir.path())? {
+        let path = entry?.path();
+        if extension(&path) == "mp3" {
+            let size = path.metadata()?.len();
+            ensure!(
+                size > 0 && size <= MAX_INLINE_BYTES,
+                "Invalid audio chunk size: {size} bytes"
+            );
+            chunks.push((path, "audio/mp3".to_string()));
+        }
     }
-
-    let mut chunks: Vec<PathBuf> = std::fs::read_dir(&chunk_dir)?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("mp3"))
-        .collect();
+    ensure!(!chunks.is_empty(), "ffmpeg produced no audio chunks");
     chunks.sort();
-    Ok(chunks.into_iter().map(|p| (p, "audio/mp3".to_string())).collect())
+    let _ = chunk_dir.keep();
+    Ok(chunks)
 }
 
-
 pub fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
-    let canonical_source = source_path
-        .canonicalize()
-        .unwrap_or_else(|_| source_path.to_path_buf());
-    let canonical_dest = if dest_path.exists() {
-        dest_path
-            .canonicalize()
-            .unwrap_or_else(|_| dest_path.to_path_buf())
-    } else {
-        let file_name = dest_path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_else(|| std::ffi::OsString::from("aurascribe-audio.mp3"));
-        let parent = dest_path.parent().filter(|p| !p.as_os_str().is_empty());
-        match parent {
-            Some(p) => p
-                .canonicalize()
-                .unwrap_or_else(|_| p.to_path_buf())
-                .join(file_name),
-            None => file_name.into(),
-        }
-    };
-    if canonical_source == canonical_dest {
-        return Err(anyhow!(
-            "--save-audio path is the input file; choose a different path ({})",
-            dest_path.display()
-        ));
-    }
+    check_local(source_path)?;
+    let source = source_path.canonicalize()?;
+    ensure!(
+        dest_path.canonicalize().ok().as_ref() != Some(&source),
+        "--save-audio path is the input file; choose a different path ({})",
+        dest_path.display()
+    );
 
-    if let Some(parent) = dest_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
-    // Write to a temporary file in the destination directory, then rename into
-    // place so a failed encode or copy never leaves a truncated destination.
-    let mut temp_name = dest_path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("aurascribe-audio.mp3"));
-    temp_name.push(".part");
-    let temp_path = dest_path.with_file_name(temp_name);
-    let is_mp3 = source_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("mp3"))
-        .unwrap_or(false);
-    if is_mp3 {
-        if let Err(e) = std::fs::copy(source_path, &temp_path) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(e).with_context(|| format!("Failed to copy MP3 audio to {}", dest_path.display()));
-        }
+    let parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    // A unique sibling avoids clobbering another user's .part file on failure.
+    let temp_path = NamedTempFile::new_in(parent)?.into_temp_path();
+    if extension(source_path) == "mp3" && probe_media(source_path)?.matches_extension != Some(false)
+    {
+        std::fs::copy(source_path, &temp_path)
+            .with_context(|| format!("Failed to copy MP3 audio to {}", dest_path.display()))?;
     } else {
-        let status = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "warning",
-                "-y",
-                "-i",
-            ])
-            .arg(source_path)
+        let status = local_command("ffmpeg", source_path)?
             .args([
                 "-map",
                 "0:a:0",
@@ -371,19 +637,19 @@ pub fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
                 "libmp3lame",
                 "-b:a",
                 "128k",
-                // The temporary name ends in .part, so name the container explicitly.
                 "-f",
                 "mp3",
             ])
-            .arg(&temp_path)
+            .arg(temp_path.canonicalize()?)
             .status()
             .context("ffmpeg is required to export --save-audio as MP3")?;
-        if !status.success() {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(anyhow!("ffmpeg failed to export MP3 audio to {}", dest_path.display()));
-        }
+        ensure!(
+            status.success(),
+            "ffmpeg failed to export MP3 audio ({status})"
+        );
     }
-    std::fs::rename(&temp_path, dest_path)
+    temp_path
+        .persist(dest_path)
         .with_context(|| format!("Failed to move MP3 audio to {}", dest_path.display()))?;
     Ok(())
 }
@@ -391,6 +657,203 @@ pub fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_platform_hosts_and_their_subdomains_use_extractors() {
+        for s in [
+            "HTTPS://M.YouTube.COM:443/watch?v=clip&list=collection",
+            "https://youtu.be/clip",
+            "https://player.vimeo.com./video/1",
+            "https://x.com/i/spaces/12345678901234",
+            "https://mobile.twitter.com/i/spaces/1234567890123",
+        ] {
+            let url = Url::parse(s).unwrap();
+            check_url(&url).unwrap();
+            assert!(is_platform(&url));
+        }
+        for s in [
+            "https://notyoutube.com/file.mp3",
+            "https://youtube.com.example.org/file.mp3",
+            "https://example.org/x.com/i/spaces/1234567890123",
+            "https://example.org/file.mp3?ref=loom.com#twitter.com/",
+            "https://example.org/file.mp3#youtu.be/clip",
+        ] {
+            assert!(!is_platform(&Url::parse(s).unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_collections_and_userinfo_without_echoing_url() {
+        let dir = tempfile::tempdir().unwrap();
+        for (s, guidance) in [
+            ("https://example.org/Feed.XML", "enclosure"),
+            ("https://example.org/rss/", "enclosure"),
+            ("https://example.org/stream.m3u8", "single recording"),
+            (
+                "https://youtube.com/playlist?list=collection",
+                "single recording",
+            ),
+            (
+                "https://youtube.com/watch?list=collection",
+                "single recording",
+            ),
+            ("https://user@example.org/file.mp3", "credentials"),
+        ] {
+            let input = format!("{s}#private-fragment");
+            let error = resolve_input(&input, dir.path()).await.unwrap_err();
+            assert!(error.to_string().contains(guidance));
+            assert!(!format!("{error:#}").contains("private-fragment"));
+        }
+    }
+
+    #[test]
+    fn recognizes_content_even_without_useful_file_extensions() {
+        assert!(is_html("text/html", b"").unwrap());
+        assert!(is_html("application/xhtml+xml", b"").unwrap());
+        assert!(is_html("", b"\xef\xbb\xbf  <!DOCTYPE HTML>").unwrap());
+        assert!(is_html("application/octet-stream", b"<!-- note --><HTML>").unwrap());
+        assert!(!is_html("audio/mpeg", b"ID3").unwrap());
+        for (mime, prefix) in [
+            ("application/atom+xml", "".as_bytes()),
+            ("application/rss+xml", b""),
+            ("", b"<?xml version='1.0'?>\n<rss version='2.0'>"),
+            ("", b"\n<feed xmlns='atom'>"),
+        ] {
+            assert!(is_html(mime, prefix)
+                .unwrap_err()
+                .to_string()
+                .contains("enclosure"));
+        }
+        assert!(is_html("application/vnd.apple.mpegurl", &[]).is_err());
+        assert!(is_html("", b"#EXTM3U").is_err());
+        let path = Path::new("download");
+        assert_eq!(download_extension(path, "audio/mpeg"), "mp3");
+        assert_eq!(
+            download_extension(path, "application/octet-stream"),
+            "media"
+        );
+        assert_eq!(detect_mime(path), "application/octet-stream");
+        assert_eq!(detect_mime(Path::new("video.MP4")), "video/mp4");
+        assert_eq!(detect_mime(Path::new("audio.m4a")), "audio/mp4");
+    }
+
+    #[tokio::test]
+    async fn streamed_limit_is_cumulative_and_incomplete_files_are_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut partial = Download::new(dir.path(), 4).unwrap();
+        partial.write(b"abc").await.unwrap();
+        assert!(partial.write(b"de").await.is_err());
+        drop(partial);
+        let empty = Download::new(dir.path(), 4).unwrap();
+        assert!(empty.finish("Empty".into(), "mp3").await.is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let mut download = Download::new(dir.path(), 4).unwrap();
+        download.write(b"ab").await.unwrap();
+        download.write(b"cd").await.unwrap();
+        let source = download.finish("Sample".into(), "m4a").await.unwrap();
+        assert_eq!(source.mime_type, "audio/mp4");
+        assert_eq!(std::fs::read(source.local_audio_path).unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn downloader_reads_one_url_on_stdin_and_streams_one_item() {
+        let cmd = ytdlp_command(Path::new("."));
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|s| s.to_str().unwrap())
+            .collect();
+        for flag in [
+            "--ignore-config",
+            "--no-playlist",
+            "--no-simulate",
+            "--max-filesize",
+        ] {
+            assert!(args.contains(&flag));
+        }
+        for pair in [
+            ["--playlist-items", "1"],
+            ["--batch-file", "-"],
+            ["--output", "-"],
+        ] {
+            assert!(args.windows(2).any(|p| p == pair));
+        }
+    }
+
+    #[test]
+    fn rejects_disguised_playlists_and_limits_both_local_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mp3");
+        std::fs::write(&path, "ffconcat version 1.0\nfile 'other.wav'").unwrap();
+        assert!(prepare_chunks(&path, dir.path()).is_err());
+        assert!(export_audio_mp3(&path, &dir.path().join("out.mp3")).is_err());
+        for tool in ["ffprobe", "ffmpeg"] {
+            let cmd = local_command(tool, &path).unwrap();
+            let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+            let input = args.iter().position(|&s| s == "-i").unwrap();
+            for pair in [
+                ["-protocol_whitelist", "file"],
+                ["-format_whitelist", LOCAL_FORMATS],
+            ] {
+                assert!(args[..input].windows(2).any(|p| p == pair));
+            }
+        }
+        for blocked in ["hls", "dash", "concat", "image2"] {
+            assert!(!LOCAL_FORMATS.split(',').any(|fmt| fmt == blocked));
+        }
+    }
+
+    #[test]
+    fn real_media_normalizes_unknown_and_large_files_and_splits_long_small_audio() {
+        if ["ffmpeg", "ffprobe"]
+            .iter()
+            .any(|tool| Command::new(tool).arg("-version").output().is_err())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wav = |name: &str, rate: u32, seconds: u32| {
+            let path = dir.path().join(name);
+            let result = Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("anullsrc=r={rate}:cl=mono:d={seconds}"),
+                    "-c:a",
+                    "pcm_u8",
+                    "-f",
+                    "wav",
+                ])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            path
+        };
+        let short = wav("short.wav", 8000, 840);
+        assert_eq!(
+            prepare_chunks(&short, dir.path()).unwrap(),
+            [(short, "audio/wav".into())]
+        );
+        let long = wav("long.wav", 8000, 841);
+        assert!(long.metadata().unwrap().len() < MAX_INLINE_BYTES);
+        let parts = prepare_chunks(&long, dir.path()).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!((probe_media(&parts[0].0).unwrap().duration.unwrap() - 840.0).abs() < 0.1);
+        let large = wav("large.wav", 16000, 840);
+        assert!(large.metadata().unwrap().len() > MAX_INLINE_BYTES);
+        for path in [large, wav("unknown", 8000, 1)] {
+            let parts = prepare_chunks(&path, dir.path()).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_ne!(parts[0].0, path);
+            assert_eq!(parts[0].1, "audio/mp3");
+        }
+    }
 
     #[test]
     fn refuses_to_overwrite_input_file_with_save_audio() {

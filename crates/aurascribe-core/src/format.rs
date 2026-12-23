@@ -18,6 +18,7 @@ pub enum OutputFormat {
     Text,
     Json,
     Srt,
+    Vtt,
 }
 
 impl OutputFormat {
@@ -27,16 +28,17 @@ impl OutputFormat {
             "txt" | "text" => Ok(Self::Text),
             "json" => Ok(Self::Json),
             "srt" | "captions" => Ok(Self::Srt),
-            other => anyhow::bail!("Unsupported output format: {other} (expected md, txt, json, srt)"),
+            "vtt" | "webvtt" => Ok(Self::Vtt),
+            other => anyhow::bail!(
+                "Unsupported output format: {other} (expected md, txt, json, srt, vtt)"
+            ),
         }
     }
 }
 
 pub fn parse_raw_turns(raw: &str) -> Vec<Turn> {
-    let re = Regex::new(
-        r"^\*{0,2}\[([^\]\-]+?)\s*-\s*([^\]]+?)\]\s*([^:]+?):\*{0,2}\s*(.*)$",
-    )
-    .expect("valid regex");
+    let re = Regex::new(r"^\*{0,2}\[([^\]\-]+?)\s*-\s*([^\]]+?)\]\s*([^:]+?):\*{0,2}\s*(.*)$")
+        .expect("valid regex");
 
     let mut turns = Vec::new();
     for line in raw.lines() {
@@ -130,12 +132,14 @@ pub fn render_transcript(
             }
             Ok(out.trim_end().to_string() + "\n")
         }
-        OutputFormat::Srt => Ok(crate::subrip::render(turns)),
+        OutputFormat::Srt | OutputFormat::Vtt => Ok(crate::subrip::render(turns, format)),
         OutputFormat::Markdown => {
             let mut out = String::new();
             out.push_str(&format!("# {clean_title}\n\n"));
             out.push_str(&format!("- **Source:** {source}\n"));
-            out.push_str(&format!("- **Model:** `{model}` (speaker-diarized, consecutive turns grouped)\n\n---\n\n"));
+            out.push_str(&format!(
+                "- **Model:** `{model}` (speaker-diarized, consecutive turns grouped)\n\n---\n\n"
+            ));
             for t in turns {
                 if include_timestamps {
                     if let (Some(s), Some(e)) = (&t.start, &t.end) {
@@ -149,7 +153,6 @@ pub fn render_transcript(
         }
     }
 }
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartSection {
@@ -175,11 +178,17 @@ pub fn sanitize_filename_title(title: &str) -> String {
         .replace("\u{2014}", " - ")
         .chars()
         .map(|c| match c {
-            '/' | '\\' | '\0' => '-',
+            '/' | '\\' => '-',
+            c if c.is_control() => '-',
             _ => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.').trim();
+    // Leave room for " Transcript.json" within a 255-byte component.
+    let limit = cleaned
+        .char_indices()
+        .find(|(i, _)| *i >= 200)
+        .map_or(cleaned.len(), |(i, _)| i);
+    let trimmed = cleaned[..limit].trim().trim_matches('.').trim();
     if trimmed.is_empty() {
         "Recording".to_string()
     } else {
@@ -193,6 +202,7 @@ pub fn default_transcript_filename(title: &str, format: OutputFormat) -> String 
         OutputFormat::Text => "txt",
         OutputFormat::Json => "json",
         OutputFormat::Srt => "srt",
+        OutputFormat::Vtt => "vtt",
     };
     format!("{} Transcript.{ext}", sanitize_filename_title(title))
 }
@@ -202,16 +212,7 @@ pub fn default_audio_filename(title: &str) -> String {
 }
 
 pub fn parse_timestamp_secs(ts: &str) -> Option<u64> {
-    let whole = ts.trim().split(['.', ',']).next()?;
-    let nums: Vec<u64> = whole
-        .split(':')
-        .map(|p| p.trim().parse::<u64>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    match nums.as_slice() {
-        [m, s] => Some(m * 60 + s),
-        [h, m, s] => Some(h * 3600 + m * 60 + s),
-        _ => None,
-    }
+    crate::subrip::milliseconds(ts).map(|ms| ms / 1_000)
 }
 
 pub fn format_timestamp_secs(total_secs: u64) -> String {
@@ -231,8 +232,14 @@ pub fn shift_turn_timestamps(turns: &[Turn], offset_secs: u64) -> Vec<Turn> {
     }
     let shift = |ts: &Option<String>| {
         ts.as_deref()
-            .and_then(parse_timestamp_secs)
-            .map(|secs| format_timestamp_secs(secs + offset_secs))
+            .and_then(crate::subrip::milliseconds)
+            .and_then(|ms| {
+                let mut stamp = format_timestamp_secs((ms / 1_000).checked_add(offset_secs)?);
+                if ms % 1_000 != 0 {
+                    stamp.push_str(&format!(".{:03}", ms % 1_000));
+                }
+                Some(stamp)
+            })
             .or_else(|| ts.clone())
     };
     turns
@@ -260,7 +267,14 @@ pub fn render_named_transcript(
     include_timestamps: bool,
 ) -> anyhow::Result<String> {
     if format != OutputFormat::Markdown {
-        return render_transcript(meta.title, meta.source, meta.model, all_turns, format, include_timestamps);
+        return render_transcript(
+            meta.title,
+            meta.source,
+            meta.model,
+            all_turns,
+            format,
+            include_timestamps,
+        );
     }
 
     let clean_title = meta.title.replace("\u{2014}", " - ");
@@ -268,11 +282,16 @@ pub fn render_named_transcript(
     out.push_str(&format!("# {clean_title} - Named Transcript\n\n"));
     out.push_str(&format!("- **Source:** {}\n", meta.source));
     if !meta.candidate_speakers.is_empty() {
-        out.push_str(&format!("- **Speakers / Roster:** {}\n", meta.candidate_speakers.join(", ")));
+        out.push_str(&format!(
+            "- **Speakers / Roster:** {}\n",
+            meta.candidate_speakers.join(", ")
+        ));
     }
     let seg_count = meta.parts.len().max(1);
     if seg_count > 1 {
-        out.push_str(&format!("- **Segments:** {seg_count} x 14-minute segments\n"));
+        out.push_str(&format!(
+            "- **Segments:** {seg_count} x 14-minute segments\n"
+        ));
     }
     if !meta.candidate_speakers.is_empty() {
         out.push_str(&format!(
@@ -302,7 +321,10 @@ pub fn render_named_transcript(
     let multi_part = meta.parts.len() > 1;
     for part in meta.parts {
         if multi_part {
-            out.push_str(&format!("## Part {} ({})\n\n", part.part_number, part.time_range));
+            out.push_str(&format!(
+                "## Part {} ({})\n\n",
+                part.part_number, part.time_range
+            ));
         }
         if !part.speaker_map.is_empty() {
             let legend: Vec<String> = part
@@ -311,7 +333,11 @@ pub fn render_named_transcript(
                 .map(|(k, v)| format!("{k} -> {v}"))
                 .collect();
             if multi_part {
-                out.push_str(&format!("> **Speakers in Part {}:** {}\n\n", part.part_number, legend.join(" | ")));
+                out.push_str(&format!(
+                    "> **Speakers in Part {}:** {}\n\n",
+                    part.part_number,
+                    legend.join(" | ")
+                ));
             } else {
                 out.push_str(&format!("> **Speakers:** {}\n\n", legend.join(" | ")));
             }
@@ -347,7 +373,15 @@ mod tests {
         assert_eq!(merged[0].text, "Hello there. Welcome back!");
         assert_eq!(merged[1].speaker, "Guest");
 
-        let md = render_transcript("Demo", "sample.mp3", "gemini-transcribe-1", &merged, OutputFormat::Markdown, false).unwrap();
+        let md = render_transcript(
+            "Demo",
+            "sample.mp3",
+            "gemini-transcribe-1",
+            &merged,
+            OutputFormat::Markdown,
+            false,
+        )
+        .unwrap();
         assert!(!md.contains("[00:01.00"));
         assert!(md.contains("**Auny:** Hello there. Welcome back!"));
         assert!(!md.contains('\u{2014}'));
@@ -365,6 +399,37 @@ mod tests {
         let same = shift_turn_timestamps(&turns, 0);
         assert_eq!(same[0].start.as_deref(), Some("00:00"));
         assert_eq!(same[0].end.as_deref(), Some("00:10"));
+    }
+
+    #[test]
+    fn captions_keep_fractional_times_across_chunks() {
+        let raw = "[00:01.075 - 00:03.50] Speaker 1: Yes & no <hello> -->";
+        let shifted = shift_turn_timestamps(&parse_raw_turns(raw), 5 * 840);
+        let vtt = OutputFormat::parse("vtt").unwrap();
+        assert_eq!(vtt, OutputFormat::Vtt);
+        assert_eq!(
+            default_transcript_filename("Clip", vtt),
+            "Clip Transcript.vtt"
+        );
+        let text = render_transcript("Clip", "clip.mp3", "model", &shifted, vtt, false).unwrap();
+        assert_eq!(text, "WEBVTT\n\n01:10:01.075 --> 01:10:03.500\nSpeaker 1: Yes &amp; no &lt;hello&gt; --&gt;\n\n");
+        let srt = render_transcript(
+            "Clip",
+            "clip.mp3",
+            "model",
+            &shifted,
+            OutputFormat::Srt,
+            false,
+        )
+        .unwrap();
+        assert!(srt.starts_with("1\n01:10:01,075 --> 01:10:03,500\n"));
+    }
+
+    #[test]
+    fn multibyte_filename_fits_on_disk() {
+        let filename = default_transcript_filename(&"語".repeat(120), OutputFormat::Json);
+        assert!(filename.len() < 255);
+        assert!(filename.ends_with(" Transcript.json"));
     }
 
     #[test]
@@ -409,7 +474,8 @@ mod tests {
             medium_confidence: 0,
             unconfirmed: 0,
         };
-        let md = render_named_transcript(&meta, &parts[0].turns, OutputFormat::Markdown, false).unwrap();
+        let md =
+            render_named_transcript(&meta, &parts[0].turns, OutputFormat::Markdown, false).unwrap();
         assert!(md.contains("# The Salon | AI - Named Transcript"));
         assert!(md.contains("> **Speakers:** Speaker 1 -> Auny"));
         assert!(md.contains("**Auny:** Hello world."));

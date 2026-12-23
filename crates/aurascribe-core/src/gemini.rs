@@ -1,9 +1,32 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;
-use reqwest::Client;
+use reqwest::{header::HeaderValue, Client};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
+
+use crate::media::MAX_INLINE_BYTES;
+
+const REQUEST_TIMEOUT: &str = "AURASCRIBE_GEMINI_TIMEOUT_SECS";
+const CONNECT_TIMEOUT: &str = "AURASCRIBE_GEMINI_CONNECT_TIMEOUT_SECS";
+
+fn configured_timeout(name: &str, default: u32) -> Result<Duration> {
+    let seconds = match std::env::var(name) {
+        Ok(raw) => raw.trim().parse::<u32>().ok().filter(|&n| n > 0),
+        Err(std::env::VarError::NotPresent) => Some(default),
+        Err(_) => None,
+    }
+    .with_context(|| format!("{name} must be a positive number of seconds"))?;
+    Ok(Duration::from_secs(seconds.into()))
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Transcribe,
+    Attribute,
+    Analyze,
+    Embed,
+}
 
 #[derive(Clone)]
 pub struct GeminiClient {
@@ -34,13 +57,25 @@ impl Default for TranscribeOptions {
 }
 
 impl GeminiClient {
+    fn http_builder() -> reqwest::ClientBuilder {
+        Client::builder()
+            // A custom API-key header must never follow a redirect.
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .user_agent(concat!("aurascribe/", env!("CARGO_PKG_VERSION")))
+    }
+
+    /// Configure total and connection timeouts in seconds via
+    /// AURASCRIBE_GEMINI_TIMEOUT_SECS and AURASCRIBE_GEMINI_CONNECT_TIMEOUT_SECS.
     pub fn new(api_key: String) -> Result<Self> {
         if api_key.trim().is_empty() {
-            return Err(anyhow!("GEMINI_API_KEY is empty. Export GEMINI_API_KEY or pass --api-key."));
+            return Err(anyhow!(
+                "Set GEMINI_API_KEY in the environment before starting AuraScribe."
+            ));
         }
-        let http = Client::builder()
-            .timeout(Duration::from_secs(180))
-            .user_agent("aurascribe/0.1.3")
+        let http = Self::http_builder()
+            .timeout(configured_timeout(REQUEST_TIMEOUT, 180)?)
+            .connect_timeout(configured_timeout(CONNECT_TIMEOUT, 15)?)
             .build()?;
         Ok(Self {
             http,
@@ -49,79 +84,129 @@ impl GeminiClient {
         })
     }
 
+    /// Each model has its own attempt limit. Only a definite failure can
+    /// trigger a retry or a model switch. Replaying a timed-out upload can
+    /// submit the same paid request twice.
+    async fn post<'a>(
+        &self,
+        operation: Operation,
+        models: &[(&'a str, u32)],
+        mut body: Value,
+    ) -> Result<(Value, &'a str)> {
+        let name = match operation {
+            Operation::Transcribe => "transcribe",
+            Operation::Attribute => "speaker attribution",
+            Operation::Analyze => "analyze_audio",
+            Operation::Embed => "embed",
+        };
+        let mut key =
+            HeaderValue::from_str(&self.api_key).context("Invalid GEMINI_API_KEY header")?;
+        key.set_sensitive(true);
+        let mut errors = Vec::new();
+        'models: for &(model, attempts) in models {
+            let path = match operation {
+                Operation::Transcribe => {
+                    body["model"] = json!(model);
+                    "interactions".to_string()
+                }
+                Operation::Attribute | Operation::Analyze => {
+                    format!("models/{model}:generateContent")
+                }
+                Operation::Embed => format!("models/{model}:batchEmbedContents"),
+            };
+            let url = format!("{}/{path}", self.base_url);
+            let transport_error = |error: reqwest::Error| {
+                let hint = if error.is_timeout() {
+                    format!(" timed out. The request may have been processed. Check {REQUEST_TIMEOUT} and {CONNECT_TIMEOUT}")
+                } else {
+                    " failed".to_string()
+                };
+                anyhow::Error::new(error.without_url())
+                    .context(format!("Gemini {name} ({model}){hint}"))
+            };
+            for attempt in 1..=attempts {
+                let result = self
+                    .http
+                    .post(&url)
+                    .header("x-goog-api-key", key.clone())
+                    .json(&body)
+                    .send()
+                    .await;
+                let response = match result {
+                    Ok(response) => response,
+                    Err(error)
+                        if error.is_connect() && !error.is_timeout() && attempt < attempts =>
+                    {
+                        tokio::time::sleep(Duration::from_secs(3 * u64::from(attempt))).await;
+                        continue;
+                    }
+                    Err(error) => return Err(transport_error(error)),
+                };
+                let status = response.status();
+                let text = response.text().await.map_err(transport_error)?;
+                if status.is_success() {
+                    let value: Value = serde_json::from_str(&text)
+                        .with_context(|| format!("Invalid Gemini {name} JSON ({model})"))?;
+                    if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+                        let detail = error.to_string().replace(&self.api_key, "[redacted]");
+                        bail!("Gemini {name} ({model}) failed: {detail}");
+                    }
+                    return Ok((value, model));
+                }
+
+                // 408 and 504 can leave the outcome of an upload unknown.
+                let transient = matches!(status.as_u16(), 429 | 500 | 502 | 503);
+                if transient && attempt < attempts {
+                    tokio::time::sleep(Duration::from_secs(3 * u64::from(attempt))).await;
+                    continue;
+                }
+                let detail = text.replace(&self.api_key, "[redacted]");
+                errors.push(format!("{model} HTTP {status}: {detail}"));
+                if transient || matches!(status.as_u16(), 403 | 404) {
+                    continue 'models;
+                }
+                break 'models;
+            }
+        }
+        bail!("Gemini {name} failed: {}", errors.join("\n"))
+    }
+
     pub async fn transcribe_bytes(
         &self,
         audio_bytes: &[u8],
         mime_type: &str,
         opts: &TranscribeOptions,
     ) -> Result<(String, String)> {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(audio_bytes);
-        let mut last_err = String::new();
+        let mut tcfg = json!({ "mode": transcription_mode_object(&opts.mode) });
+        if !opts.custom_vocabulary.is_empty() {
+            tcfg["custom_vocabulary"] =
+                json!(opts.custom_vocabulary.iter().take(1000).collect::<Vec<_>>());
+        }
+        if !opts.language_codes.is_empty() {
+            tcfg["language_codes"] = json!(opts.language_codes);
+        }
+        let body = json!({
+            "store": false,
+            "stream": false,
+            "generation_config": { "transcription_config": tcfg },
+            "input": [{
+                "type": "audio",
+                "mime_type": mime_type,
+                "data": base64::engine::general_purpose::STANDARD.encode(audio_bytes),
+            }]
+        });
 
-        for attempt in 0..6u32 {
-            let model = if attempt < 4 {
-                opts.model.as_str()
-            } else {
-                opts.fallback_model.as_deref().unwrap_or(opts.model.as_str())
-            };
-
-            let mode_obj = transcription_mode_object(&opts.mode);
-            let mut tcfg = json!({ "mode": mode_obj });
-            if !opts.custom_vocabulary.is_empty() {
-                let vocab: Vec<&str> = opts.custom_vocabulary.iter().take(1000).map(|s| s.as_str()).collect();
-                tcfg["custom_vocabulary"] = json!(vocab);
-            }
-            if !opts.language_codes.is_empty() {
-                tcfg["language_codes"] = json!(opts.language_codes);
-            }
-
-            let body = json!({
-                "model": model,
-                "store": false,
-                "stream": false,
-                "generation_config": {
-                    "transcription_config": tcfg
-                },
-                "input": [{
-                    "type": "audio",
-                    "mime_type": mime_type,
-                    "data": b64,
-                }]
-            });
-
-            let resp = self
-                .http
-                .post(format!("{}/interactions", self.base_url))
-                .header("x-goog-api-key", &self.api_key)
-                .json(&body)
-                .send()
-                .await;
-
-            match resp {
-                Ok(r) => {
-                    let status = r.status();
-                    let text = r.text().await.unwrap_or_default();
-                    if status.is_success() {
-                        let v: Value = serde_json::from_str(&text)
-                            .context("Failed to parse Gemini Interactions response JSON")?;
-                        let out = extract_interaction_text(&v)
-                            .ok_or_else(|| anyhow!("No output text in Gemini response: {}", truncate_at_char_boundary(&text, 400)))?;
-                        return Ok((out, model.to_string()));
-                    }
-                    last_err = format!("HTTP {}: {}", status.as_u16(), truncate_at_char_boundary(&text, 400));
-                    if matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504) {
-                        tokio::time::sleep(Duration::from_secs(3 * (attempt as u64 + 1))).await;
-                        continue;
-                    }
-                    return Err(anyhow!("Gemini transcribe error ({model}): {last_err}"));
-                }
-                Err(e) => {
-                    last_err = e.to_string();
-                    tokio::time::sleep(Duration::from_secs(3 * (attempt as u64 + 1))).await;
-                }
+        let mut models = vec![(opts.model.as_str(), 4)];
+        if let Some(fallback) = opts.fallback_model.as_deref() {
+            if !fallback.trim().is_empty() && fallback != opts.model {
+                models.push((fallback, 2));
             }
         }
-        Err(anyhow!("Gemini transcribe exhausted retries: {last_err}"))
+        let (response, model) = self.post(Operation::Transcribe, &models, body).await?;
+        let text = extract_interaction_text(&response).with_context(|| {
+            format!("Malformed or incomplete Gemini transcription response ({model})")
+        })?;
+        Ok((text, model.to_string()))
     }
 
     pub async fn attribute_speakers(
@@ -134,11 +219,6 @@ impl GeminiClient {
         if detected_speakers.is_empty() || candidate_names.is_empty() {
             return Ok(HashMap::new());
         }
-        if detected_speakers.len() == 1 && candidate_names.len() == 1 {
-            let mut m = HashMap::new();
-            m.insert(detected_speakers[0].clone(), candidate_names[0].clone());
-            return Ok(m);
-        }
         let prompt = format!(
             "Map speaker labels in this transcript segment to real names from the candidate list.\n\
              Context: {context_hint}\n\
@@ -146,11 +226,10 @@ impl GeminiClient {
              Detected labels: {}\n\n\
              Transcript excerpt:\n{}\n\n\
              Return ONLY a single JSON object (NOT a JSON array) mapping every detected label to: the exact candidate name if high confidence, \"Likely <candidate name>\" if medium confidence, or \"<label> (unconfirmed)\" if unsure. Never invent names.",
-            candidate_names.join(", "),
-            detected_speakers.join(", "),
+            json!(candidate_names),
+            json!(detected_speakers),
             truncate_at_char_boundary(transcript_excerpt, 10000)
         );
-
         let body = json!({
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -158,28 +237,15 @@ impl GeminiClient {
                 "responseMimeType": "application/json"
             }
         });
-
-        for model in ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-4-hydrogen"] {
-            let resp = self
-                .http
-                .post(format!("{}/models/{model}:generateContent", self.base_url))
-                .header("x-goog-api-key", &self.api_key)
-                .json(&body)
-                .send()
-                .await;
-            if let Ok(r) = resp {
-                if r.status().is_success() {
-                    if let Ok(v) = r.json::<Value>().await {
-                        if let Some(txt) = v["candidates"][0]["content"]["parts"][0]["text"].as_str() {
-                            if let Some(map) = parse_speaker_map_json(txt) {
-                                return Ok(map);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(HashMap::new())
+        let models = [
+            ("gemini-3.5-flash-lite", 1),
+            ("gemini-2.5-flash", 1),
+            ("gemini-4-hydrogen", 1),
+        ];
+        let (response, model) = self.post(Operation::Attribute, &models, body).await?;
+        let text = generated_text(&response)
+            .with_context(|| format!("Empty Gemini speaker attribution response ({model})"))?;
+        validated_speaker_map(&text, detected_speakers, candidate_names)
     }
 
     pub async fn analyze_audio(
@@ -189,70 +255,39 @@ impl GeminiClient {
         question: &str,
         model: &str,
     ) -> Result<String> {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(audio_bytes);
+        ensure!(
+            !audio_bytes.is_empty(),
+            "Audio analysis requires a nonempty audio file"
+        );
+        ensure!(
+            audio_bytes.len() as u64 <= MAX_INLINE_BYTES,
+            "Audio analysis supports at most {} MiB per request. Trim or compress the audio first.",
+            MAX_INLINE_BYTES / (1024 * 1024)
+        );
         let body = json!({
             "contents": [{
                 "parts": [
                     {"text": question},
-                    {"inline_data": {"mime_type": mime_type, "data": b64}}
+                    {"inline_data": {
+                        "mime_type": mime_type,
+                        "data": base64::engine::general_purpose::STANDARD.encode(audio_bytes),
+                    }}
                 ]
             }]
         });
-        let mut candidates = vec![model];
-        for fb in ["gemini-3.5-flash", "gemini-2.5-flash"] {
-            if fb != model {
-                candidates.push(fb);
+        let mut models = vec![(model, 2)];
+        for fallback in ["gemini-3.5-flash", "gemini-2.5-flash"] {
+            if fallback != model {
+                models.push((fallback, 2));
             }
         }
-        let mut last_err = String::new();
-        for m in candidates {
-            for attempt in 0..2u32 {
-                let resp = self
-                    .http
-                    .post(format!("{}/models/{m}:generateContent", self.base_url))
-                    .header("x-goog-api-key", &self.api_key)
-                    .json(&body)
-                    .send()
-                    .await;
-                match resp {
-                    Ok(r) => {
-                        let status = r.status();
-                        let text = r.text().await.unwrap_or_default();
-                        if status.is_success() {
-                            let v: Value = serde_json::from_str(&text)?;
-                            let out = v["candidates"][0]["content"]["parts"]
-                                .as_array()
-                                .map(|parts| {
-                                    parts
-                                        .iter()
-                                        .filter_map(|p| p["text"].as_str())
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                })
-                                .unwrap_or_default();
-                            return Ok(out);
-                        }
-                        last_err = format!("HTTP {} ({m}): {}", status.as_u16(), truncate_at_char_boundary(&text, 300));
-                        if matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504) {
-                            if attempt == 0 {
-                                tokio::time::sleep(Duration::from_secs(2)).await;
-                                continue;
-                            }
-                            break;
-                        }
-                        return Err(anyhow!("Gemini analyze_audio {last_err}"));
-                    }
-                    Err(e) => {
-                        last_err = format!("{m}: {e}");
-                        break;
-                    }
-                }
-            }
-        }
-        Err(anyhow!("Gemini analyze_audio failed across fallback models: {last_err}"))
+        let (response, used_model) = self.post(Operation::Analyze, &models, body).await?;
+        generated_text(&response)
+            .with_context(|| format!("Empty Gemini audio analysis answer ({used_model})"))
     }
 
     pub async fn embed_texts(&self, texts: &[String], dim: usize) -> Result<Vec<Vec<f32>>> {
+        ensure!(dim > 0, "Embedding dimension must be positive");
         let mut all = Vec::with_capacity(texts.len());
         for batch in texts.chunks(50) {
             let reqs: Vec<Value> = batch
@@ -266,54 +301,60 @@ impl GeminiClient {
                 })
                 .collect();
             let body = json!({ "requests": reqs });
-            let mut ok = false;
-            let mut last_err = String::new();
-            for attempt in 0..5u32 {
-                let r = self
-                    .http
-                    .post(format!("{}/models/gemini-embedding-001:batchEmbedContents", self.base_url))
-                    .header("x-goog-api-key", &self.api_key)
-                    .json(&body)
-                    .send()
-                    .await;
-                match r {
-                    Ok(resp) if resp.status().is_success() => {
-                        let v: Value = resp.json().await?;
-                        if let Some(embs) = v["embeddings"].as_array() {
-                            for e in embs {
-                                let vec: Vec<f32> = e["values"]
-                                    .as_array()
-                                    .unwrap_or(&vec![])
-                                    .iter()
-                                    .filter_map(|x| x.as_f64().map(|f| f as f32))
-                                    .collect();
-                                all.push(vec);
-                            }
-                            ok = true;
-                            break;
-                        }
-                    }
-                    Ok(resp) => {
-                        let code = resp.status().as_u16();
-                        last_err = format!("HTTP {code}: {}", resp.text().await.unwrap_or_default());
-                        if matches!(code, 429 | 500 | 503) {
-                            tokio::time::sleep(Duration::from_secs(4 * (attempt as u64 + 1))).await;
-                            continue;
-                        }
-                        return Err(anyhow!("Gemini embed error: {last_err}"));
-                    }
-                    Err(e) => {
-                        last_err = e.to_string();
-                        tokio::time::sleep(Duration::from_secs(4 * (attempt as u64 + 1))).await;
-                    }
-                }
-            }
-            if !ok {
-                return Err(anyhow!("Gemini embed exhausted retries: {last_err}"));
-            }
+            let (response, _) = self
+                .post(Operation::Embed, &[("gemini-embedding-001", 5)], body)
+                .await?;
+            all.extend(parse_embeddings(&response, batch.len(), dim)?);
         }
         Ok(all)
     }
+}
+
+fn generated_text(response: &Value) -> Option<String> {
+    let parts = response["candidates"][0]["content"]["parts"].as_array()?;
+    let text = parts
+        .iter()
+        .filter(|part| is_model_output(part))
+        .filter_map(|part| part["text"].as_str())
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
+}
+
+fn parse_embeddings(response: &Value, expected: usize, dim: usize) -> Result<Vec<Vec<f32>>> {
+    let embeddings = response["embeddings"]
+        .as_array()
+        .context("Missing Gemini embeddings array")?;
+    ensure!(
+        embeddings.len() == expected,
+        "Expected {expected} Gemini embeddings, got {}",
+        embeddings.len()
+    );
+    let mut batch = Vec::with_capacity(expected);
+    for (index, embedding) in embeddings.iter().enumerate() {
+        let values = embedding["values"]
+            .as_array()
+            .with_context(|| format!("Missing values for Gemini embedding {index}"))?;
+        ensure!(
+            values.len() == dim,
+            "Expected dimension {dim} for Gemini embedding {index}, got {}",
+            values.len()
+        );
+        let mut vector = Vec::with_capacity(dim);
+        for (i, value) in values.iter().enumerate() {
+            let number = value
+                .as_f64()
+                .map(|n| n as f32)
+                .filter(|n| n.is_finite())
+                .with_context(|| {
+                    format!("Invalid value at index {i} of Gemini embedding {index}")
+                })?;
+            vector.push(number);
+        }
+        batch.push(vector);
+    }
+    Ok(batch)
 }
 
 fn truncate_at_char_boundary(text: &str, max_bytes: usize) -> &str {
@@ -340,127 +381,600 @@ fn transcription_mode_object(mode: &str) -> Value {
     })
 }
 
-fn format_speaker_tag(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("spk:") {
-        if let Ok(n) = rest.parse::<usize>() {
-            return format!("Speaker {}", n + 1);
+fn format_speaker_tag(raw: &str) -> Option<String> {
+    // Raw turns are line based and use a colon to terminate the speaker label.
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let label = raw.trim();
+    if let Some(id) = label.strip_prefix("spk:") {
+        let n = id.parse::<usize>().ok()?.checked_add(1)?;
+        return Some(format!("Speaker {n}"));
+    }
+    match label {
+        "" => Some("Speaker 1".into()),
+        _ if label.contains(':') => None,
+        _ => Some(label.to_owned()),
+    }
+}
+
+fn offset_ms(value: Option<&Value>, default: u64) -> Option<u64> {
+    let Some(value) = value else {
+        return Some(default);
+    };
+    let offset = value.as_str()?;
+    let seconds = offset
+        .strip_suffix('s')
+        .unwrap_or(offset)
+        .parse::<f64>()
+        .ok()?;
+    let millis = (seconds * 1000.0).round();
+    (seconds >= 0.0 && millis < u64::MAX as f64).then_some(millis as u64)
+}
+
+fn format_offset_mmss(ms: u64) -> String {
+    format!("{:02}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+}
+
+fn append_word_turns(annotations: &[Value], lines: &mut Vec<String>) -> Option<()> {
+    let mut speaker = String::new();
+    let (mut start, mut end) = (0, 0);
+    let mut words = Vec::new();
+    let turn = |start, end, speaker: &str, words: &[&str]| {
+        format!(
+            "[{} - {}] {speaker}: {}",
+            format_offset_mmss(start),
+            format_offset_mmss(end),
+            words.join(" ")
+        )
+    };
+    for ann in annotations {
+        let word = ann["text"].as_str()?.trim();
+        if word.is_empty() {
+            continue;
         }
+        let next = format_speaker_tag(ann.get("speaker").map_or(Some(""), Value::as_str)?)?;
+        // Untimed punctuation must not reset a known end time to zero.
+        let word_start = offset_ms(ann.get("start_offset"), end)?;
+        let word_end = offset_ms(ann.get("end_offset"), word_start)?;
+        if word_end < word_start {
+            return None;
+        }
+        // Keep word-level boundaries for caption spans. The pipeline
+        // recombines consecutive spans from a speaker for prose.
+        if !words.is_empty()
+            && (speaker != next
+                || words.len() >= 12
+                || word_start.saturating_sub(end) >= 1000
+                || word_start.saturating_sub(start) >= 6000)
+        {
+            lines.push(turn(start, end, &speaker, &words));
+            words.clear();
+        }
+        if words.is_empty() {
+            speaker = next;
+            start = word_start;
+            end = word_end;
+        } else {
+            end = end.max(word_end);
+        }
+        words.push(word);
     }
-    if raw.trim().is_empty() {
-        "Speaker 1".to_string()
-    } else {
-        raw.trim().to_string()
+    if !words.is_empty() {
+        lines.push(turn(start, end, &speaker, &words));
     }
+    Some(())
 }
 
-fn format_offset_mmss(offset: &str) -> String {
-    let secs = offset.trim_end_matches('s').parse::<f64>().unwrap_or(0.0).max(0.0) as u64;
-    let m = secs / 60;
-    let s = secs % 60;
-    format!("{m:02}:{s:02}")
+fn is_model_output(value: &Value) -> bool {
+    !matches!(
+        value["type"].as_str(),
+        Some("user_input" | "system_input" | "thought" | "thought_summary")
+    ) && !matches!(value["role"].as_str(), Some("user" | "system"))
+        && value["thought"] != true
 }
 
-fn extract_interaction_text(v: &Value) -> Option<String> {
-    if let Some(steps) = v["steps"].as_array() {
-        let mut lines: Vec<String> = Vec::new();
-        let mut plain_parts: Vec<String> = Vec::new();
-
-        for step in steps {
-            if let Some(contents) = step["content"].as_array() {
-                for item in contents {
-                    if let Some(anns) = item["annotations"].as_array() {
-                        let mut cur_spk: Option<String> = None;
-                        let mut cur_start = String::new();
-                        let mut cur_end = String::new();
-                        let mut cur_words: Vec<String> = Vec::new();
-
-                        for ann in anns {
-                            let Some(word) = ann["text"].as_str() else { continue };
-                            let word = word.trim();
-                            if word.is_empty() {
-                                continue;
-                            }
-                            let spk = format_speaker_tag(ann["speaker"].as_str().unwrap_or(""));
-                            let start_ts = format_offset_mmss(ann["start_offset"].as_str().unwrap_or("0s"));
-                            let end_ts = format_offset_mmss(ann["end_offset"].as_str().unwrap_or(ann["start_offset"].as_str().unwrap_or("0s")));
-                            if cur_spk.as_deref() != Some(spk.as_str()) {
-                                if let Some(prev) = cur_spk.take() {
-                                    if !cur_words.is_empty() {
-                                        lines.push(format!("[{cur_start} - {cur_end}] {prev}: {}", cur_words.join(" ")));
-                                    }
-                                }
-                                cur_spk = Some(spk);
-                                cur_start = start_ts;
-                                cur_end = end_ts.clone();
-                                cur_words.clear();
-                            } else {
-                                cur_end = end_ts;
-                            }
-                            cur_words.push(word.to_string());
-                        }
-                        if let Some(prev) = cur_spk {
-                            if !cur_words.is_empty() {
-                                lines.push(format!("[{cur_start} - {cur_end}] {prev}: {}", cur_words.join(" ")));
-                            }
-                        }
-                    }
-                    if let Some(t) = item["text"].as_str() {
-                        if !t.trim().is_empty() {
-                            plain_parts.push(t.trim().to_string());
-                        }
-                    }
+fn append_output_items(items: &[Value], lines: &mut Vec<String>) -> Option<bool> {
+    let mut saw_output = items.is_empty();
+    for item in items.iter().filter(|item| is_model_output(item)) {
+        let before = lines.len();
+        let text = match item.get("text") {
+            Some(text) => text.as_str()?.trim(),
+            None if item.get("annotations").is_some() => "",
+            None => return None,
+        };
+        if let Some(annotations) = item.get("annotations") {
+            if annotations
+                .as_array()
+                .and_then(|words| append_word_turns(words, lines))
+                .is_none()
+            {
+                // Drop only this item's partial spans and prefer its complete text.
+                lines.truncate(before);
+                if text.is_empty() {
+                    return None;
                 }
             }
         }
+        saw_output = true;
+        // Prefer word annotations per item. A plain item may appear before
+        // or after an annotated item in the same response.
+        if lines.len() == before && !text.is_empty() {
+            lines.push(text.to_string());
+        }
+    }
+    Some(saw_output)
+}
 
+fn extract_interaction_text(v: &Value) -> Option<String> {
+    if v.get("error").is_some_and(|e| !e.is_null()) {
+        return None;
+    }
+    if let Some(status) = v.get("status") {
+        if !matches!(status.as_str()?, "completed" | "success" | "succeeded") {
+            return None;
+        }
+    }
+
+    // Only an explicitly empty output in a recognized response can mean
+    // silence. Unknown schemas and failed interactions must remain errors.
+    let mut saw_output = false;
+    let mut lines = Vec::new();
+    if let Some(steps) = v.get("steps") {
+        let steps = steps.as_array()?;
+        saw_output |= steps.is_empty();
+        for step in steps.iter().filter(|step| is_model_output(step)) {
+            saw_output |= append_output_items(step["content"].as_array()?, &mut lines)?;
+        }
         if !lines.is_empty() {
             return Some(lines.join("\n"));
         }
-        if !plain_parts.is_empty() {
-            return Some(plain_parts.join("\n"));
+    }
+    if let Some(text) = v.get("output_text") {
+        let text = text.as_str()?;
+        saw_output = true;
+        if !text.trim().is_empty() {
+            return Some(text.to_string());
         }
     }
-    if let Some(s) = v["output_text"].as_str() {
-        if !s.trim().is_empty() {
-            return Some(s.to_string());
-        }
+    if let Some(outputs) = v.get("outputs") {
+        saw_output |= append_output_items(outputs.as_array()?, &mut lines)?;
     }
-    if let Some(outputs) = v["outputs"].as_array() {
-        let joined: String = outputs
-            .iter()
-            .filter_map(|o| o["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !joined.trim().is_empty() {
-            return Some(joined);
-        }
-    }
-    None
+    saw_output.then(|| lines.join("\n"))
 }
 
 pub fn parse_speaker_map_json(raw: &str) -> Option<HashMap<String, String>> {
-    let mut v: Value = serde_json::from_str(raw).ok()?;
-    if let Some(arr) = v.as_array() {
-        v = arr.first()?.clone();
-    }
-    if let Some(inner) = v.get("speakers") {
-        if inner.is_object() {
-            v = inner.clone();
-        }
-    }
-    let obj = v.as_object()?;
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let object = match &value {
+        Value::Array(items) if items.len() == 1 => items[0].as_object()?,
+        _ => value.as_object()?,
+    };
+    let object = match object.get("speakers") {
+        Some(inner) if object.len() == 1 && inner.is_object() => inner.as_object()?,
+        _ => object,
+    };
     let mut map = HashMap::new();
-    for (k, val) in obj {
-        if let Some(s) = val.as_str() {
-            map.insert(k.clone(), s.to_string());
+    for (label, value) in object {
+        let name = value.as_str()?;
+        if label.trim().is_empty()
+            || name.trim().is_empty()
+            || label.chars().chain(name.chars()).any(char::is_control)
+        {
+            return None;
         }
+        map.insert(label.clone(), name.to_string());
     }
-    Some(map)
+    (!map.is_empty()).then_some(map)
+}
+
+fn validated_speaker_map(
+    raw: &str,
+    detected: &[String],
+    candidates: &[String],
+) -> Result<HashMap<String, String>> {
+    let map = parse_speaker_map_json(raw).context("Invalid Gemini speaker attribution JSON")?;
+    for label in detected {
+        ensure!(
+            map.contains_key(label),
+            "Gemini speaker attribution is missing a detected label"
+        );
+    }
+    for (label, name) in &map {
+        ensure!(
+            detected.contains(label),
+            "Gemini speaker attribution returned an unknown label"
+        );
+        let matches_candidate = candidates.iter().any(|candidate| {
+            !candidate.trim().is_empty()
+                && (name == candidate || name.strip_prefix("Likely ") == Some(candidate.as_str()))
+        });
+        ensure!(
+            matches_candidate || *name == format!("{label} (unconfirmed)"),
+            "Gemini speaker attribution returned a name outside the candidate list"
+        );
+    }
+    Ok(map)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+    use tokio::time::timeout;
+
+    const PLACEHOLDER: &str = "offline-placeholder";
+
+    fn local_client(listener: &TcpListener, deadline: Duration) -> GeminiClient {
+        GeminiClient {
+            http: GeminiClient::http_builder()
+                .no_proxy()
+                .timeout(deadline)
+                .build()
+                .unwrap(),
+            api_key: PLACEHOLDER.into(),
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+        }
+    }
+
+    // Serve a finite sequence of fixtures on loopback and capture the requests.
+    async fn fixtures(
+        replies: Vec<(u16, Value)>,
+    ) -> (GeminiClient, JoinHandle<Vec<(String, Value)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = local_client(&listener, Duration::from_secs(3));
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, reply) in replies {
+                let (stream, _) = timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert!(stream.read_line(&mut head).await.unwrap() > 0);
+                }
+                let path = head.split_whitespace().nth(1).unwrap();
+                assert!(!path.contains('?') && !path.contains(PLACEHOLDER));
+                let headers = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.trim()))
+                    .collect::<HashMap<_, _>>();
+                assert_eq!(headers["x-goog-api-key"], PLACEHOLDER);
+                let mut data = vec![0; headers["content-length"].parse().unwrap()];
+                stream.read_exact(&mut data).await.unwrap();
+                requests.push((path.to_string(), serde_json::from_slice(&data).unwrap()));
+                let body = reply.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nLocation: /redirect\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+            requests
+        });
+        (client, handle)
+    }
+
+    fn generation(text: &str) -> Value {
+        json!({"candidates":[{"content":{"parts":[{"text": text}]}}]})
+    }
+
+    #[tokio::test]
+    async fn unavailable_transcription_model_falls_back_and_reports_silence() {
+        for code in [403, 404] {
+            let (client, requests) = fixtures(vec![
+                (code, json!({"error":"model unavailable"})),
+                (200, json!({"status":"completed","outputs":[]})),
+            ])
+            .await;
+            let opts = TranscribeOptions::default();
+            let (text, used) = client
+                .transcribe_bytes(b"sample", "audio/mp3", &opts)
+                .await
+                .unwrap();
+            assert!(text.is_empty());
+            assert_eq!(Some(&used), opts.fallback_model.as_ref());
+            let calls = requests.await.unwrap();
+            assert_eq!(calls[0].0, "/interactions");
+            assert_eq!(calls[0].1["model"], opts.model);
+            assert_eq!(calls[1].1["model"], used);
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_http_error_envelope_cannot_be_mistaken_for_silence() {
+        let (client, requests) = fixtures(vec![(
+            200,
+            json!({"outputs":[], "error":{"message":"failed","detail":PLACEHOLDER}}),
+        )])
+        .await;
+        let error = client
+            .transcribe_bytes(b"sample", "audio/mp3", &TranscribeOptions::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("failed") && error.contains("[redacted]"));
+        assert!(!error.contains(PLACEHOLDER));
+        assert_eq!(requests.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_upload_timeout_never_replays_a_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = local_client(&listener, Duration::from_millis(100));
+        let opts = TranscribeOptions::default();
+        let error = timeout(
+            Duration::from_secs(2),
+            client.transcribe_bytes(b"sample", "audio/mp3", &opts),
+        )
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("timed out") && error.contains(REQUEST_TIMEOUT));
+        let _first = timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn redirects_and_ambiguous_http_timeouts_are_terminal() {
+        for status in [307, 408, 504] {
+            let (client, requests) = fixtures(vec![(status, json!({}))]).await;
+            let error = client
+                .analyze_audio(b"sample", "audio/mp3", "tone?", "primary")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&status.to_string()));
+            assert_eq!(requests.await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn analysis_checks_input_before_upload_and_rejects_empty_answers() {
+        let (client, requests) = fixtures(vec![
+            (403, json!({})),
+            (404, json!({})),
+            (200, generation(" \n")),
+        ])
+        .await;
+        for audio in [vec![], vec![0; MAX_INLINE_BYTES as usize + 1]] {
+            let error = client
+                .analyze_audio(&audio, "audio/mp3", "tone?", "primary")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Audio analysis"));
+        }
+        let error = client
+            .analyze_audio(b"sample", "audio/mp3", "tone?", "primary")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Empty Gemini audio analysis"));
+        let calls = requests.await.unwrap();
+        assert_eq!(calls[0].0, "/models/primary:generateContent");
+        assert_eq!(calls[1].0, "/models/gemini-3.5-flash:generateContent");
+        assert_eq!(calls[2].0, "/models/gemini-2.5-flash:generateContent");
+    }
+
+    #[tokio::test]
+    async fn one_candidate_still_requires_attribution_and_failures_are_reported() {
+        let (client, requests) = fixtures(vec![
+            (
+                200,
+                generation(r#"{"Speaker 1":"Speaker 1 (unconfirmed)"}"#),
+            ),
+            (403, json!({"error": PLACEHOLDER})),
+            (404, json!({"error":"model unavailable"})),
+            (403, json!({"error":"permission denied"})),
+        ])
+        .await;
+        let labels = ["Speaker 1".to_string()];
+        let names = ["Lee".to_string()];
+        let map = client
+            .attribute_speakers("Hello", &labels, &names, "")
+            .await
+            .unwrap();
+        assert_eq!(map["Speaker 1"], "Speaker 1 (unconfirmed)");
+        let error = client
+            .attribute_speakers("Hello", &labels, &names, "")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("speaker attribution") && error.contains("permission denied"));
+        assert!(error.contains("model unavailable") && error.contains("[redacted]"));
+        assert!(!error.contains(PLACEHOLDER));
+        assert_eq!(requests.await.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn speaker_attribution_only_accepts_the_exact_roster_and_detected_labels() {
+        let labels = ["Speaker 1".to_string()];
+        let names = ["Lee".to_string()];
+        for name in ["Lee", "Likely Lee", "Speaker 1 (unconfirmed)"] {
+            let response = json!({"Speaker 1": name}).to_string();
+            assert!(validated_speaker_map(&response, &labels, &names).is_ok());
+        }
+        for response in [
+            "{}",
+            "[]",
+            "malformed",
+            r#"{"Speaker 1":"Alex"}"#,
+            r#"{"Speaker 1":"Likely Alex"}"#,
+            r#"{"Speaker 1":"Lee\n"}"#,
+            r#"{"Speaker 1":"Speaker 2 (unconfirmed)"}"#,
+            r#"{"Speaker 1":"Lee","Speaker 2":"Lee"}"#,
+            r#"{"Speaker 1":"Lee","extra":false}"#,
+            r#"{"Speaker 2":"Lee"}"#,
+        ] {
+            assert!(validated_speaker_map(response, &labels, &names).is_err());
+        }
+    }
+
+    #[test]
+    fn embedding_count_dimensions_and_elements_must_all_match() {
+        let response = json!({"embeddings":[{"values":[0.5,-1]}]});
+        assert_eq!(
+            parse_embeddings(&response, 1, 2).unwrap(),
+            vec![vec![0.5, -1.0]]
+        );
+        assert!(parse_embeddings(&response, 2, 2).is_err());
+        assert!(parse_embeddings(&response, 1, 3).is_err());
+        for malformed in [
+            json!({}),
+            json!({"embeddings":[{}]}),
+            json!({"embeddings":[{"values":[0,"1"]}]}),
+            json!({"embeddings":[{"values":[0,1e100]}]}),
+        ] {
+            assert!(parse_embeddings(&malformed, 1, 2).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn embeddings_preserve_order_and_validate_each_batch() {
+        let texts: Vec<_> = (0..51).map(|i| format!("text {i}")).collect();
+        let full = vec![json!({"values":[1,2]}); 50];
+        let (client, requests) = fixtures(vec![
+            (200, json!({"embeddings": full})),
+            (200, json!({"embeddings":[{"values":[3,4]}]})),
+        ])
+        .await;
+        assert!(client.embed_texts(&texts, 0).await.is_err());
+        let embeddings = client.embed_texts(&texts, 2).await.unwrap();
+        assert_eq!(embeddings.len(), 51);
+        assert_eq!(embeddings[49], [1.0, 2.0]);
+        assert_eq!(embeddings[50], [3.0, 4.0]);
+        let calls = requests.await.unwrap();
+        assert_eq!(calls[0].1["requests"].as_array().unwrap().len(), 50);
+        let last = &calls[1].1["requests"][0];
+        assert_eq!(last["content"]["parts"][0]["text"], "text 50");
+        assert_eq!(last["outputDimensionality"], 2);
+    }
+
+    #[test]
+    fn explicit_empty_output_is_silence_but_invalid_responses_are_errors() {
+        for silent in [
+            json!({"steps":[]}),
+            json!({"steps":[{"content":[]}]}),
+            json!({"steps":[{"content":[{"annotations":[]}]}]}),
+            json!({"steps":[{"content":[{"text":" "}]}]}),
+            json!({"output_text":"\n"}),
+            json!({"outputs":[{"text":""}]}),
+        ] {
+            assert_eq!(extract_interaction_text(&silent).as_deref(), Some(""));
+        }
+        for malformed in [
+            json!({}),
+            json!({"status":"failed", "steps":[]}),
+            json!({"error":"bad request", "outputs":[]}),
+            json!({"steps":[{}]}),
+            json!({"steps":[{"content":[{"annotations":[{}]}]}]}),
+            json!({"outputs":[{"unexpected":true}]}),
+            json!({"steps":[], "outputs":[{"unexpected":true}]}),
+            json!({"outputs":[{"text":""}, 42]}),
+            json!({"steps":[{"content":[]}, null]}),
+            json!({"output_text":false}),
+        ] {
+            assert!(extract_interaction_text(&malformed).is_none());
+        }
+    }
+
+    #[test]
+    fn untimed_words_keep_the_previous_end_and_malformed_annotations_fail() {
+        let last = json!({"text":"hello","start_offset":"5s","end_offset":"6.125s"});
+        let response = json!({"outputs":[{"annotations":[last, {"text":"again"}]}]});
+        assert_eq!(
+            extract_interaction_text(&response).as_deref(),
+            Some("[00:05.000 - 00:06.125] Speaker 1: hello again")
+        );
+        for invalid in [
+            json!({"speaker":false}),
+            json!({"speaker":"spk:bad"}),
+            json!({"speaker":"Name: other"}),
+            json!({"speaker":"A\nB"}),
+            json!({"start_offset":"-0.0001s"}),
+            json!({"start_offset":"NaN"}),
+            json!({"start_offset":"bad","end_offset":"7s"}),
+            json!({"start_offset":"8s","end_offset":"7s"}),
+        ] {
+            let mut word = invalid;
+            word["text"] = json!("again");
+            let response = json!({"outputs":[{"annotations":[last, word]}]});
+            assert!(extract_interaction_text(&response).is_none(), "{word}");
+        }
+    }
+
+    #[test]
+    fn ordered_mixed_output_deduplicates_annotation_text_and_ignores_non_output() {
+        let response = json!({"steps":[
+            {"type":"user_input","content":[{"text":"ignore input"}]},
+            {"type":"thought","content":[{"text":"ignore thought"}]},
+            {"type":"model_output","content":[
+                {"text":"First"},
+                {"thought":true,"text":"ignore thought"},
+                {"text":"Second","annotations":[{"text":"Second","speaker":"spk:1"}]},
+                {"text":"Third","annotations":[]}
+            ]}
+        ]});
+        assert_eq!(
+            extract_interaction_text(&response).as_deref(),
+            Some("First\n[00:00.000 - 00:00.000] Speaker 2: Second\nThird")
+        );
+    }
+
+    #[test]
+    fn bad_annotations_keep_the_complete_text_if_available() {
+        let response = json!({"outputs":[{"text":"All words.", "annotations":[
+            {"text":"All","speaker":"spk:0"}, {"text":"words","speaker":"spk:1"}, {}
+        ]}]});
+        assert_eq!(
+            extract_interaction_text(&response).as_deref(),
+            Some("All words.")
+        );
+    }
+
+    #[test]
+    fn captions_use_word_boundaries_after_a_pause() {
+        let mut lines = Vec::new();
+        append_word_turns(&[
+            json!({"text":"First","speaker":"spk:0","start_offset":"0.25s","end_offset":"1s"}),
+            json!({"text":"Second","speaker":"spk:0","start_offset":"7.82s","end_offset":"8.05s"}),
+        ], &mut lines).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1], "[00:07.820 - 00:08.050] Speaker 1: Second");
+    }
+
+    #[test]
+    fn word_turns_keep_fractional_boundaries_across_speakers() {
+        let response = json!({"steps":[{"content":[{"annotations":[
+            {"text":"Hi","speaker":"spk:0","start_offset":"0.015s","end_offset":"0.250s"},
+            {"text":"there","speaker":"spk:0","start_offset":"0.420s","end_offset":"1.123456s"},
+            {"text":"Hello","speaker":"spk:1","start_offset":"59.9999s","end_offset":"61.25s"}
+        ]}]}]});
+        let raw = extract_interaction_text(&response).unwrap();
+        let turns = crate::format::parse_raw_turns(&raw);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].text, "Hi there");
+        assert_eq!(turns[0].start.as_deref(), Some("00:00.015"));
+        assert_eq!(turns[0].end.as_deref(), Some("00:01.123"));
+        assert_eq!(turns[1].speaker, "Speaker 2");
+        assert_eq!(turns[1].start.as_deref(), Some("01:00.000"));
+        assert_eq!(turns[1].end.as_deref(), Some("01:01.250"));
+    }
 
     #[test]
     fn parses_dict_nested_and_list_speaker_maps() {
