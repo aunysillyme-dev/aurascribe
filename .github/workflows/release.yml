@@ -28,10 +28,10 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       ref: ${{ steps.ver.outputs.ref }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
       - name: Resolve or auto-bump version
@@ -56,7 +56,11 @@ jobs:
           fi
 
           CUR_VER=$(node -p "require('./package.json').version")
-          if npm view "aurascribe@${CUR_VER}" version >/dev/null 2>&1; then
+          # Bump when this version is already taken: its tag exists on another
+          # commit, or npm already has it. A release is never rebuilt over an
+          # existing tag, so published binaries always match their tag.
+          TAG_SHA=$(git rev-parse -q --verify "refs/tags/v${CUR_VER}^{commit}" || true)
+          if { [[ -n "$TAG_SHA" && "$TAG_SHA" != "$(git rev-parse HEAD)" ]]; } || npm view "aurascribe@${CUR_VER}" version >/dev/null 2>&1; then
             NEXT_VER=$(node -e "const [a,b,c] = process.argv[1].split('.').map(Number); console.log(\`\${a}.\${b}.\${c+1}\`);" "$CUR_VER")
             node -e "
               const fs = require('fs');
@@ -95,7 +99,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
@@ -109,7 +113,7 @@ jobs:
           tar -czf "$FILE" -C target/${{ matrix.target }}/release aurascribe
           sha256sum "$FILE" > "${FILE}.sha256"
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: aurascribe-${{ matrix.target }}.tar.gz
       - name: Upload to GitHub Release
@@ -124,9 +128,11 @@ jobs:
 
   build-macos:
     needs: prepare
-    runs-on: macos-latest
+    # Intel runner on purpose: jobs on the arm64 pool were repeatedly cancelled
+    # after 15 minutes without a runner. It cross-compiles the arm64 target.
+    runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
@@ -144,7 +150,7 @@ jobs:
             shasum -a 256 "$FILE" > "${FILE}.sha256"
           done
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: aurascribe-*-apple-darwin.tar.gz
       - name: Upload to GitHub Release
@@ -178,10 +184,10 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.ref }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
