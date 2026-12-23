@@ -121,7 +121,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
-          generate_release_notes: true
           make_latest: "false"
           files: |
             aurascribe-${{ matrix.target }}.tar.gz
@@ -158,7 +157,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
-          generate_release_notes: true
           make_latest: "false"
           files: |
             aurascribe-aarch64-apple-darwin.tar.gz
@@ -173,7 +171,16 @@ jobs:
       contents: write
     steps:
       - name: Mark release latest once all platform tarballs are uploaded
-        run: gh release edit "$TAG" --latest --repo "$GITHUB_REPOSITORY"
+        shell: bash
+        run: |
+          # Platform jobs share a release. Add notes once, preserving custom notes on reruns.
+          body=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""')
+          if [[ -z "$body" ]]; then
+            notes=$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" --jq .body)
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file - --latest <<< "$notes"
+          else
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
