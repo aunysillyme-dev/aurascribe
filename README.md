@@ -167,7 +167,7 @@ AuraScribe ships thin plugin packages for four AI agent ecosystems, all powered 
 <summary><strong>1-click copy: GitHub Actions workflow (auto-transcribe in CI)</strong></summary>
 
 ```yaml
-- uses: aunysillyme-dev/aurascribe@v0.1.3
+- uses: aunysillyme-dev/aurascribe@v0.1.6
   with:
     input: "https://x.com/i/spaces/SPACE_ID"
     speakers: "Host Name,Guest Name"
