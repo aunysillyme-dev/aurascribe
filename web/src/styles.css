@@ -201,9 +201,20 @@ form[aria-label="Speech settings"] > .primary { margin-top: 0; }
 .turns, .matches { list-style: none; padding: 0; }
 .turns li, .matches li { padding: .8rem 0; border-top: 1px solid var(--line); }
 .turns .speaker { padding: .35rem .5rem; color: var(--accent); background: transparent; border: none; font-weight: 650; }
+.turn-head { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
 .speaker svg { width: .94rem; height: .94rem; }
 .turns p { margin: .2rem .5rem .6rem; line-height: 1.6; font-size: 1.1rem; }
 .time { margin-left: .6rem; color: var(--muted); font: .88rem var(--mono); }
+.time-seek {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+  font: .84rem var(--mono);
+  min-height: 2rem;
+  padding: .2rem .45rem;
+}
+#language-hint { color: var(--muted); font-size: .89rem; margin-bottom: 0; }
+#language-hint.error { color: var(--error); }
 .matches button, .lyrics button { display: block; text-align: start; width: 100%; border-color: transparent; background: none; font-weight: 450; line-height: 1.5; }
 .lyrics button { font-size: 1.21rem; margin: .3rem 0; }
 .lyrics h4 { margin: 1.4rem .92rem .6rem; }

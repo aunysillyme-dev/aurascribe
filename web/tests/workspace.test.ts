@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { readKey, saveKey } from '../src/KeySettings'
 import { activeLine } from '../src/Lyrics'
 import { canSearchHybrid, passagesWithOrigins } from '../src/Search'
-import { SpeechResult, terms } from '../src/Speech'
+import { SpeechResult, parseLanguageHints, terms } from '../src/Speech'
 import { hasSeenStarPrompt, markStarPromptSeen } from '../src/StarToast'
 import { processChunks } from '../src/jobs'
 import { buildTranscript, timedLines } from '../src/lib/format'
@@ -112,7 +112,12 @@ it('parses vocabulary without counting blank or repeated terms', () => {
   expect(terms('Alex, team name\n alex,\r\nTesting')).toEqual(['Alex', 'team name', 'Testing'])
 })
 
-it('disables only SRT when even one ungrouped cue lacks a usable range', () => {
+it('parses and validates BCP-47 language hints', () => {
+  expect(parseLanguageHints('en, es, zh-CN, EN')).toEqual({ codes: ['en', 'es', 'zh-CN'], invalid: [] })
+  expect(parseLanguageHints('en, 123, fr_CA')).toEqual({ codes: ['en'], invalid: ['123', 'fr_CA'] })
+})
+
+it('disables SRT and WebVTT when even one ungrouped cue lacks a usable range', () => {
   const timed = { speaker: 'A', text: 'First', start: '00:00', end: '00:01' }
   for (const next of [{}, { start: '00:01' }, { start: '00:01', end: '00:01' }, { start: '00:01', end: '00:02' }]) {
     const transcript = buildTranscript('Example', 'file.wav', [{
@@ -120,11 +125,12 @@ it('disables only SRT when even one ungrouped cue lacks a usable range', () => {
       turns: [timed, { ...next, speaker: 'A', text: 'Second' }],
     }])
     const html = renderToStaticMarkup(createElement(SpeechResult, {
-      transcript, turns: transcript.parts[0].turns, rename: vi.fn(), mp3: vi.fn(),
+      transcript, turns: transcript.parts[0].turns, rename: vi.fn(), seek: vi.fn(), mp3: vi.fn(),
       busy: false, selected: null, timestamps: false,
     }))
     expect(/disabled=""[^>]*>\.srt/.test(html)).toBe(next.end !== '00:02')
-    expect(html.includes('SRT needs timing')).toBe(next.end !== '00:02')
+    expect(/disabled=""[^>]*>\.vtt/.test(html)).toBe(next.end !== '00:02')
+    expect(html.includes('SRT and WebVTT need timing')).toBe(next.end !== '00:02')
     expect(html).not.toMatch(/disabled=""[^>]*>\.(md|json|txt|mp3)/)
   }
 })

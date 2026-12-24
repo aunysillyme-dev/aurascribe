@@ -2,12 +2,25 @@ import { useRef, useState } from 'react'
 import { Exports } from './Actions'
 import { Icon } from './Icon'
 import {
-  defaultTranscriptFilename, distinctTerms, renderJson, renderNamedTranscript, renderSrt, renderText, timestampSeconds,
+  defaultTranscriptFilename, distinctTerms, renderJson, renderNamedTranscript, renderSrt, renderText, renderVtt, timestampSeconds,
 } from './lib/format'
 import type { Transcript, TranscribeOptions, Turn } from './lib/types'
 
 export function terms(input: string) {
   return distinctTerms(input.split(/[,\n]/).map(value => value.trim()).filter(Boolean))
+}
+
+const bcp47 = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/
+
+export function parseLanguageHints(input: string): { codes: string[]; invalid: string[] } {
+  const raw = distinctTerms(input.split(/[,\s]+/).map(value => value.trim()).filter(Boolean))
+  const codes: string[] = []
+  const invalid: string[] = []
+  for (const item of raw) {
+    if (bcp47.test(item)) codes.push(item)
+    else invalid.push(item)
+  }
+  return { codes, invalid }
 }
 
 export function SpeechSettings({ busy, transcribe, timestamps, setTimestamps }: {
@@ -18,21 +31,25 @@ export function SpeechSettings({ busy, transcribe, timestamps, setTimestamps }: 
 }) {
   const [speakers, setSpeakers] = useState<string[]>([])
   const [draft, setDraft] = useState('')
+  const [languages, setLanguages] = useState('')
   const [vocab, setVocab] = useState('')
   const names = distinctTerms([...speakers, ...terms(draft)])
   const vocabulary = terms(vocab)
   const count = distinctTerms([...names, ...vocabulary]).length
+  const parsedLanguages = parseLanguageHints(languages)
+  const badLanguages = parsedLanguages.invalid.length > 0
   const addNames = () => { setSpeakers(names); setDraft('') }
 
   return <form aria-label="Speech settings" onSubmit={event => {
     event.preventDefault()
     addNames()
-    if (count <= 1000) transcribe({
+    if (count <= 1000 && !badLanguages) transcribe({
       speakers: names, vocabulary,
+      languageCodes: parsedLanguages.codes,
       mode: event.currentTarget.styleMode.value,
     })
   }}>
-    <button type="submit" className="primary" disabled={busy || count > 1000}>Transcribe speech</button>
+    <button type="submit" className="primary" disabled={busy || count > 1000 || badLanguages}>Transcribe speech</button>
     <fieldset className="style-picker" disabled={busy}>
       <legend>Speech style</legend>
       <div className="actions">
@@ -71,6 +88,15 @@ export function SpeechSettings({ busy, transcribe, timestamps, setTimestamps }: 
         <button type="button" disabled={!draft.trim()} onClick={addNames}>Add</button>
       </div>
     </fieldset>
+    <label htmlFor="languages">Language hints (optional)</label>
+    <input id="languages" disabled={busy} value={languages} placeholder="e.g. en, es, zh-CN"
+      aria-describedby="language-hint" aria-invalid={badLanguages}
+      onChange={e => setLanguages(e.target.value)} />
+    <p id="language-hint" className={badLanguages ? 'error' : ''}>
+      {badLanguages
+        ? `Enter valid BCP-47 language codes such as en or fr-CA (invalid: ${parsedLanguages.invalid.join(', ')}).`
+        : 'Optional BCP-47 codes for multilingual recordings, separated by commas.'}
+    </p>
     <label htmlFor="vocab">Custom vocabulary (optional)</label>
     <textarea id="vocab" rows={2} disabled={busy} value={vocab} onChange={e => setVocab(e.target.value)}
       aria-describedby="vocab-count" aria-invalid={count > 1000} />
@@ -102,10 +128,11 @@ function Speaker({ name, rename, busy }: {
     aria-label={`Rename ${name}`} onClick={() => setEditing(true)}>{name}<Icon name="pen" /></button>
 }
 
-export function SpeechResult({ transcript, turns, rename, busy, mp3, timestamps, selected }: {
+export function SpeechResult({ transcript, turns, rename, seek, busy, mp3, timestamps, selected }: {
   transcript: Transcript
   turns: Turn[]
   rename: (from: string, to: string) => void
+  seek?: (stamp: string) => void
   busy: boolean
   mp3: () => void
   timestamps: boolean
@@ -121,16 +148,22 @@ export function SpeechResult({ transcript, turns, rename, busy, mp3, timestamps,
     <Exports files={[
       [filename('md'), () => renderNamedTranscript(transcript, timestamps)],
       [filename('srt'), () => renderSrt(transcript)],
+      [filename('vtt'), () => renderVtt(transcript)],
       [filename('json'), () => renderJson(transcript)],
       [filename('txt'), () => renderText(transcript, timestamps)],
     ]} busy={busy} mp3={mp3} timed={timed} />
-    {!timed && <p>SRT needs timing for every turn. Try transcribing in Verbatim mode.</p>}
-    <p>Choose a speaker label to rename it throughout the transcript and exports.</p>
+    {!timed && <p>SRT and WebVTT need timing for every turn. Try transcribing in Verbatim mode.</p>}
+    <p>Choose a speaker label to rename it throughout the transcript and exports, or select a timestamp to jump in the player.</p>
     <ol className="turns">
       {turns.map((turn, index) => <li key={index} id={`turn-${index}`} tabIndex={-1}
         aria-current={selected === index ? 'true' : undefined}>
-        <Speaker name={turn.speaker} rename={rename} busy={busy} />
-        {timestamps && turn.start && <span className="time">{turn.start}{turn.end && ` - ${turn.end}`}</span>}
+        <div className="turn-head">
+          <Speaker name={turn.speaker} rename={rename} busy={busy} />
+          {turn.start && (seek
+            ? <button type="button" className="time-seek" aria-label={`Jump to ${turn.start}`}
+              onClick={() => seek(turn.start!)}>{turn.start}{timestamps && turn.end ? ` - ${turn.end}` : ''}</button>
+            : timestamps && <span className="time">{turn.start}{turn.end && ` - ${turn.end}`}</span>)}
+        </div>
         <p>{turn.text}</p>
       </li>)}
     </ol>

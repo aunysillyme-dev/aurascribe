@@ -248,7 +248,8 @@ export default function App() {
         {speech?.chunks.map((chunk, index) => chunk.warning &&
           <p key={index} className="error">Part {index + 1}: {chunk.warning}</p>)}
         {transcript && <SpeechResult key={revision} transcript={transcript} turns={turns} selected={selected}
-          rename={rename} busy={busy} timestamps={timestamps} mp3={() => mp3()} />}
+          rename={rename} seek={stamp => { if (audio.current) audio.current.currentTime = timestampSeconds(stamp) }}
+          busy={busy} timestamps={timestamps} mp3={() => mp3()} />}
         <SpeechSettings key={recording} busy={busy} transcribe={transcribe}
           timestamps={timestamps} setTimestamps={setTimestamps} />
       </section>
