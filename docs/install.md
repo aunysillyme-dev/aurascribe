@@ -2,9 +2,11 @@
 
 ## Try it with npm
 
-With Node.js 18 or newer, run `npx aurascribe --help`. The launcher downloads the matching binary for macOS or glibc Linux on ARM64 or x86-64, checks its release checksum and caches it in `${XDG_CACHE_HOME:-$HOME/.cache}/aurascribe`. Set `AURASCRIBE_BIN` to use an existing executable instead.
+With Node.js 18 or newer, run `npx aurascribe --help`. The launcher downloads the matching binary for macOS, Windows, or glibc Linux (ARM64 and x86-64), checks its release checksum and caches it locally (`${XDG_CACHE_HOME:-$HOME/.cache}/aurascribe` on macOS/Linux, `%LOCALAPPDATA%\aurascribe` on Windows). Set `AURASCRIBE_BIN` to use an existing executable instead.
 
 ## Install a standalone binary
+
+**macOS and Linux:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash
@@ -12,7 +14,14 @@ export PATH="$HOME/.local/bin:$PATH"
 aurascribe --version
 ```
 
-Add the export line to your shell profile for future sessions. Set `AURASCRIBE_INSTALL_DIR` before running the installer to change the destination and put that directory on your PATH. Set `AURASCRIBE_VERSION` to a tag such as `v0.1.7` to pin a release. The default is the latest release. On musl Linux or a platform without a prebuilt download, the script tries a source build with Cargo. Older glibc distributions may also need a source build.
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.ps1 | iex
+aurascribe --version
+```
+
+Set `AURASCRIBE_INSTALL_DIR` before running either installer to change the destination and put that directory on your PATH. Set `AURASCRIBE_VERSION` to a tag such as `v0.2.0` to pin a release. The default is the latest release. On musl Linux or a platform without a prebuilt download, `install.sh` tries a source build with Cargo. Older glibc distributions may also need a source build.
 
 ## Build from source with Rust 1.89 or newer
 

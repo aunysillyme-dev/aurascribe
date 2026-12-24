@@ -263,6 +263,32 @@ dialog:modal { overscroll-behavior: contain; }
 dialog::backdrop { background: #010718cf; overscroll-behavior: contain; }
 dialog input:not([type="checkbox"]) { background: var(--night); }
 
+.star-toast {
+  position: fixed;
+  right: 1.25rem;
+  bottom: calc(var(--dock-size) + 1rem);
+  z-index: 4;
+  max-width: 22rem;
+  padding: 1rem 1.1rem;
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  border-radius: .7rem;
+  box-shadow: 0 12px 32px #010718b8;
+}
+.star-toast p { margin: 0 0 .8rem; font-size: .92rem; line-height: 1.45; color: var(--muted); }
+.star-toast strong { color: var(--ink); }
+.star-toast a.primary {
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+  text-decoration: none;
+  border-radius: .4rem;
+  min-height: 2.5rem;
+  padding: .45rem .95rem;
+  font-size: .9rem;
+}
+.star-toast button { min-height: 2.5rem; padding: .45rem .8rem; font-size: .9rem; }
+
 @media (hover: hover) {
   main button:hover:not(:disabled), dialog button:hover:not(:disabled), footer button:hover, .file-actions label:hover {
     border-color: var(--ice);

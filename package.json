@@ -1,7 +1,7 @@
 {
   "name": "aurascribe",
-  "version": "0.1.8",
-  "description": "Fast audio and video transcription CLI and MCP server powered by Gemini Transcribe 1: speaker diarization, clean Markdown, hybrid search, and agent plugins.",
+  "version": "0.2.0",
+  "description": "Free, BYO-key alternative to Otter, Whisper scripts, and manual LRC tools: speaker-named transcripts, synced song lyrics, local SQLite search, web app, Rust CLI, and MCP server.",
   "license": "MIT",
   "author": "Auny (@AunySillyMe)",
   "homepage": "https://aurascribe.aunysillyme.dev",
@@ -29,6 +29,7 @@
     "AGENTS.md",
     "CLAUDE.md",
     "docs/*.md",
+    "!docs/README.zh-CN.md",
     "docs/readme/*.svg",
     "plugins/"
   ],
@@ -70,6 +71,10 @@
     "model-context-protocol",
     "meeting-transcription",
     "voice-memo-transcription",
-    "srt-subtitles"
+    "srt-subtitles",
+    "whisper-alternative",
+    "subtitles",
+    "lyrics",
+    "lrc"
   ]
 }

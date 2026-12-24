@@ -9,11 +9,13 @@ import { LyricsResult } from './Lyrics'
 import { Questions } from './Questions'
 import { Search } from './Search'
 import { SpeechResult, SpeechSettings } from './Speech'
+import { StarToast, hasSeenStarPrompt } from './StarToast'
 import { processChunks, useJob } from './jobs'
 import { exportAudioMp3, prepareAudio } from './lib/ffmpeg'
 import { buildTranscript, cleanSpeaker, defaultAudioFilename, mergeLyrics, timestampSeconds } from './lib/format'
 import { transcribeAudioChunk, transcribeLyrics } from './lib/gemini'
 import type { Lyrics, TranscribedChunk, TranscribeOptions } from './lib/types'
+import { createSampleSession } from './sample'
 import { checkFile, extensions, type ProcessAudio } from './workspace'
 
 const modes = ['Speech', 'Lyrics', 'Search', 'Audio Q&A'] as const
@@ -41,6 +43,8 @@ export default function App() {
   const [timestamps, setTimestamps] = useState(false)
   const [song, setSong] = useState<Lyrics>()
   const [selected, setSelected] = useState<number | null>(null)
+  const [sampleNote, setSampleNote] = useState('')
+  const [starOpen, setStarOpen] = useState(false)
   const { run, progress, error, status, cancel, reset } = useJob(dialog)
   const busy = !!progress
   const title = file?.name.replace(/\.[^.]+$/, '') || 'Recording'
@@ -64,12 +68,32 @@ export default function App() {
     }
   }, [previewSource])
 
+  function maybePromptStar() {
+    if (!hasSeenStarPrompt()) setStarOpen(true)
+  }
+
+  function loadSample() {
+    if (busy) return
+    reset()
+    setFileError('')
+    const sample = createSampleSession()
+    if (file) setRecording(n => n + 1)
+    setFile(sample.file)
+    setPreview(undefined)
+    setSpeech({ chunks: sample.chunks, candidates: sample.candidates, renames: {} })
+    setSong(sample.song)
+    setSelected(null)
+    setRevision(n => n + 1)
+    setSampleNote('Sample loaded (no API key needed). Rename speakers, try Search, or open Synced lyrics.')
+  }
+
   function choose(next?: File) {
     if (busy) return
     const issue = next ? checkFile(next) : ''
     setFileError(issue)
     if (issue) return
     reset()
+    setSampleNote('')
     if (file) setRecording(n => n + 1)
     setFile(next)
     setPreview(undefined)
@@ -114,9 +138,11 @@ export default function App() {
     processAudio('Transcription', (key, chunk, signal) =>
       transcribeAudioChunk(key, chunk, { ...options, title, signal }), chunks => {
       if (!chunks.some(chunk => chunk.turns.length)) throw new Error('No speech detected. Try another recording.')
+      setSampleNote('')
       setSpeech({ chunks, candidates: options.speakers ?? [], renames: {} })
       setSelected(null)
       setRevision(n => n + 1)
+      maybePromptStar()
     })
   }
 
@@ -200,13 +226,16 @@ export default function App() {
             </label>
             {file
               ? <button type="button" disabled={busy} onClick={() => choose()}>Remove file</button>
-              : <span>or drop audio or video</span>}
+              : <>
+                <button type="button" disabled={busy} onClick={loadSample}>Try sample</button>
+                <span>or drop audio or video</span>
+              </>}
           </div>
           <p role="alert" id="file-error">{fileError}</p>
         </div>
         <p className="privacy">Your file stays local until you run a task. Your browser sends audio, names, prompts and transcript data directly to Google Gemini as needed. Results stay in this tab until you replace the file or reload.</p>
       </div>
-      <div role="status">{progress?.message ?? status}</div>
+      <div role="status">{progress?.message ?? (status || sampleNote)}</div>
       {progress && <div className="actions progress">
         <progress aria-label="Processing" max={progress.total || 1}
           value={progress.total ? progress.completed : undefined} />
@@ -230,7 +259,7 @@ export default function App() {
         {song && <LyricsResult song={song} audio={audio} mp3={() => mp3()} busy={busy} />}
         <button type="button" className="primary" disabled={busy} onClick={() =>
           processAudio('Lyrics', (key, chunk, signal) => transcribeLyrics(key, chunk, { title, signal }),
-            chunks => setSong(mergeLyrics(chunks)))}>Generate lyrics</button>
+            chunks => { setSampleNote(''); setSong(mergeLyrics(chunks)); maybePromptStar() })}>Generate lyrics</button>
       </section>
       <section hidden={mode !== 'Search'} aria-labelledby="search-title">
         <h2 id="search-title" tabIndex={-1}>Search <em>transcript</em></h2>
@@ -264,6 +293,7 @@ export default function App() {
           <a href="#questions-title">FAQ</a>
         </div>}
     </div>
+    <StarToast open={starOpen} onClose={() => setStarOpen(false)} />
     <Help />
   </>
 }

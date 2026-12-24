@@ -2,6 +2,14 @@
 
 All notable changes to AuraScribe are documented in this file.
 
+## [0.2.0] - 2026-12-24
+
+### Added
+- Prebuilt Windows x64 release binary (`aurascribe-x86_64-pc-windows-msvc.zip`), PowerShell one-line installer (`scripts/install.ps1`), and Windows support in the `npx aurascribe` launcher.
+- One-click **Try sample** mode in the web app (`aurascribe.aunysillyme.dev`) with playable audio, speaker-named transcript, search, and synced lyrics requiring no API key.
+- Tasteful one-time GitHub star prompt after a completed web transcription/lyrics run and after 3 interactive CLI runs (disabled in CI, non-TTY, JSON/stdout piping, MCP, or via `AURASCRIBE_NO_STAR_PROMPT=1`).
+- Simplified Chinese documentation (`docs/README.zh-CN.md`) and web UI screenshots in the README.
+
 ## [0.1.8] - 2026-12-23
 
 ### Added

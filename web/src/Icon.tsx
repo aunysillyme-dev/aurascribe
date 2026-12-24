@@ -10,6 +10,7 @@ const icons = {
   pause: 'M8 5v14M16 5v14',
   volume: 'M3 9h4l5-5v16l-5-5H3zM16 9q3 3 0 6M19 6q6 6 0 12',
   mute: 'M3 9h4l5-5v16l-5-5H3zM16 10l5 5M21 10l-5 5',
+  star: 'M12 2.5l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.3 6.2 20.4l1.1-6.5-4.7-4.6 6.5-.9z',
 }
 
 export function Icon({ name }: { name: keyof typeof icons }) {

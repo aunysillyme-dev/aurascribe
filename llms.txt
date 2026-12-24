@@ -1,11 +1,13 @@
 # AuraScribe
 
-> A Rust CLI, MCP server and browser app for Gemini transcription, synced lyrics, audio Q&A and transcript search.
+> A Rust CLI (macOS, Linux, Windows), MCP server and browser app for Gemini speaker-named transcription, synced song lyrics, audio Q&A and local SQLite hybrid search.
 
-Install: `curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash`
+Install (macOS/Linux): `curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash`
+Install (Windows PowerShell): `irm https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.ps1 | iex`
 
 ## Docs
-- [AuraScribe web app](https://aurascribe.aunysillyme.dev): Named transcripts, lyrics, search and audio Q&A
+- [AuraScribe web app](https://aurascribe.aunysillyme.dev): Named transcripts, lyrics, search, audio Q&A, and 1-click sample demo (no API key required)
+- [简体中文 README](https://github.com/aunysillyme-dev/aurascribe/blob/main/docs/README.zh-CN.md): Chinese overview and install guide
 - [Song lyrics](https://github.com/aunysillyme-dev/aurascribe#song-lyrics): Run `aurascribe lyrics song.wav --format lrc` or call `transcribe_lyrics`. Default Markdown includes BPM, key and mood. LRC and SRT use `gemini-transcribe-1` word timing.
 - [Project, examples and versions](https://aunysillyme.dev/projects/aurascribe/)
 - [README](https://github.com/aunysillyme-dev/aurascribe/blob/main/README.md): Overview, supported audio/video formats, commands, and common questions

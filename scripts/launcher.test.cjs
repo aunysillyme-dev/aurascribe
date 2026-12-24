@@ -5,7 +5,25 @@ const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { downloadBinary } = require("../bin/aurascribe.js");
+const { downloadBinary, resolveTarget } = require("../bin/aurascribe.js");
+
+test("resolves Windows x64 and ARM64 to the prebuilt Windows zip target", () => {
+  assert.deepEqual(resolveTarget("win32", "x64"), {
+    target: "x86_64-pc-windows-msvc",
+    ext: "zip",
+    bin: "aurascribe.exe",
+  });
+  assert.deepEqual(resolveTarget("win32", "arm64"), {
+    target: "x86_64-pc-windows-msvc",
+    ext: "zip",
+    bin: "aurascribe.exe",
+  });
+  assert.deepEqual(resolveTarget("darwin", "arm64"), {
+    target: "aarch64-apple-darwin",
+    ext: "tar.gz",
+    bin: "aurascribe",
+  });
+});
 
 test("only verified tarballs replace the cached binary, including concurrent first installs", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aurascribe-install-"));

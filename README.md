@@ -1,3 +1,5 @@
+<p align="center"><b>English</b> | <a href="docs/README.zh-CN.md">简体中文</a></p>
+
 # AuraScribe
 
 <picture>
@@ -14,29 +16,51 @@
 [![Downloads](https://img.shields.io/github/downloads/aunysillyme-dev/aurascribe/total?style=flat-square&label=downloads&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://github.com/aunysillyme-dev/aurascribe/releases)
 [![Open in Codespaces](https://img.shields.io/badge/codespaces-try%20now-0E1712?style=flat-square&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://codespaces.new/aunysillyme-dev/aurascribe?quickstart=1)
 
-Use AuraScribe to transcribe audio and video with Gemini, search by speaker or sync lyrics to a song. Work in your browser, terminal or MCP client.
+**One fast, open-source tool for speaker-named transcripts, synced song lyrics, audio Q&A, and local SQLite search.** Drop any audio, video, YouTube link, or X Space and work in your browser, terminal (macOS, Linux, Windows), or MCP client with your own Gemini API key.
 
-[Open AuraScribe](https://aurascribe.aunysillyme.dev) · [Install the CLI](docs/install.md) · [Song lyrics](#song-lyrics) · [Caption formats](docs/formats.md)
+[Open Web App (Try Sample)](https://aurascribe.aunysillyme.dev) · [Install CLI](#install) · [Song Lyrics](#song-lyrics) · [AI Agent Plugins](#ai-agent-plugins) · [Caption Formats](docs/formats.md)
 
-### In your browser
+<p align="center">
+  <img src="docs/screenshots/web-speech.png" alt="AuraScribe web app showing a speaker-named transcript with live 3D audio spectrum, one-click exports, and playback dock" width="880">
+</p>
 
-Open [the web app](https://aurascribe.aunysillyme.dev) to transcribe a recording, edit speaker names, download synced lyrics, search a transcript or ask a question about the audio. Bring your Gemini API key. The browser sends the audio directly to Gemini for processing.
+## Why AuraScribe
 
-For media conversion, the site serves its own copy of `@ffmpeg/core` (GPL-2.0-or-later). See the [third-party notices](web/public/third-party-notices.txt).
+I kept switching between local Whisper scripts for files, paid transcription apps for speaker labels, and separate tools for synced `.lrc` song lyrics. AuraScribe puts all three in one free, open-source browser app, single Rust binary, and MCP server using your own Gemini API key, with local SQLite search and zero accounts or subscriptions.
 
-### In your terminal
+| Capability | AuraScribe | Whisper CLI | Paid cloud apps | Manual LRC / SRT tools |
+| --- | --- | --- | --- | --- |
+| **Free, open source, BYO key** | Yes (MIT) | Yes | Subscription | Varies |
+| **Speaker diarization + custom vocab** | Up to 1,000 terms | Extra pipeline | Yes | Manual |
+| **YouTube, X Spaces, Loom, podcasts** | Built-in (`yt-dlp`) | Separate download | Upload only | Separate download |
+| **Synced song lyrics (`.lrc` / `.srt`)** | Automatic + BPM/key | Manual alignment | Rarely | Manual timing |
+| **Local hybrid search (FTS5 + vectors)** | Built-in SQLite | External DB | Cloud lock-in | None |
+| **Browser app + CLI + MCP server** | All three | CLI only | Web only | Desktop / web |
 
-Set `GEMINI_API_KEY` in your environment and install FFmpeg with ffprobe for duration checks and audio extraction. With Node.js 18 or newer, try:
+| Synced song lyrics (`.lrc`, `.srt`, click-to-seek) | Instant transcript & speaker search |
+| :---: | :---: |
+| <img src="docs/screenshots/web-lyrics.png" alt="AuraScribe synced song lyrics with BPM, key, mood, and active line highlight"> | <img src="docs/screenshots/web-search.png" alt="AuraScribe transcript search with highlighted SQLite match and speaker jump"> |
+
+### Try in 10 seconds (Browser)
+
+Open **[aurascribe.aunysillyme.dev](https://aurascribe.aunysillyme.dev)** and click **Try sample** to test speaker renaming, search, and synced lyrics immediately with no API key. Add your Gemini API key when ready to process your own files directly from your browser.
+
+### Try in your terminal (macOS, Linux, Windows)
 
 ```bash
-npx aurascribe --help
 npx aurascribe transcribe interview.mp4 --speakers "Host Name,Guest Name" --out transcript.md
 ```
 
-Or install the standalone binary directly:
+Or install the standalone Rust binary directly:
 
 ```bash
+# macOS and Linux
 curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.ps1 | iex
 ```
 
 **For agents:** Read [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), or launch the embedded stdio MCP server with `aurascribe mcp`.
@@ -44,8 +68,6 @@ curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scr
 <p align="center">
   <img src="docs/aurascribe-trailer.gif" alt="AuraScribe transcribing an X Space into speaker-named Markdown and searching it in milliseconds" width="880">
 </p>
-
-
 
 <p align="center"><img src="docs/readme/divider.svg" alt="" width="960" height="3"></p>
 
@@ -75,7 +97,7 @@ See [docs/formats.md](docs/formats.md) for full format notes and vocabulary opti
 ## <picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/section-02-light.svg"><img alt="02 / Install" src="docs/readme/section-02.svg" width="550" height="40"></picture>
 
 
-1. Install the `aurascribe` binary with the installer script (or build from source with `cargo install --path crates/aurascribe-cli`).
+1. Install `aurascribe` using `npx aurascribe`, the macOS/Linux script (`install.sh`), the Windows PowerShell script (`install.ps1`), or Cargo (`cargo install --locked --path crates/aurascribe-cli`).
 2. Export your own Gemini API key (free tier or paid from Google AI Studio):
    ```bash
    export GEMINI_API_KEY="your-key"
@@ -85,7 +107,7 @@ See [docs/formats.md](docs/formats.md) for full format notes and vocabulary opti
    aurascribe transcribe interview.mp4 --speakers "Host Name,Guest Name" --out transcript.md
    ```
 
-AuraScribe runs with your own `GEMINI_API_KEY` and writes no telemetry. Full install flags and `ffmpeg` / `yt-dlp` setup live in [docs/install.md](docs/install.md).
+AuraScribe runs with your own `GEMINI_API_KEY` and writes no telemetry. Full install flags, Windows PowerShell setup, and `ffmpeg` / `yt-dlp` notes live in [docs/install.md](docs/install.md).
 
 
 <p align="center"><img src="docs/readme/divider.svg" alt="" width="960" height="3"></p>
@@ -195,7 +217,7 @@ For hosted media, install `yt-dlp` before the transcription step. This example r
 ```yaml
 - uses: actions/checkout@v7
 - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-- uses: aunysillyme-dev/aurascribe@v0.1.8
+- uses: aunysillyme-dev/aurascribe@v0.2.0
   with:
     input: "interview.mp4"
     speakers: "Host Name,Guest Name"
@@ -256,7 +278,7 @@ rm -f "${AURASCRIBE_INSTALL_DIR:-$HOME/.local/bin}/aurascribe" "$HOME/.cargo/bin
 rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/aurascribe"
 ```
 
-Remove any optional SQLite index files you created (`*.db`) if you want to clear local transcript indexes.
+On Windows PowerShell, remove `$HOME\.local\bin\aurascribe.exe` and `$env:LOCALAPPDATA\aurascribe`. Remove any optional SQLite index files you created (`*.db`) if you want to clear local transcript indexes.
 
 
 <p align="center"><img src="docs/readme/divider.svg" alt="" width="960" height="3"></p>
@@ -269,4 +291,5 @@ Remove any optional SQLite index files you created (`*.db`) if you want to clear
 - **Read next:** [Install & flags](docs/install.md) · [Supported formats](docs/formats.md) · [MCP server & plugins](docs/mcp.md) · [Changelog](CHANGELOG.md)
 - **Contributing:** PRs for new source resolvers, output formats, benchmarks, and marketplace manifest updates are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Credits:** Built by Auny ([@AunySillyMe](https://github.com/aunysillyme-dev)). See [CREDITS.md](CREDITS.md).
+- **Browser media conversion:** The web app serves its own copy of `@ffmpeg/core` (GPL-2.0-or-later). See [third-party notices](web/public/third-party-notices.txt).
 - **License:** MIT License. Copyright (c) 2026 Auny LLC and contributors. See [LICENSE](LICENSE).
