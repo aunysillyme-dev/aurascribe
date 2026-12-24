@@ -8,7 +8,9 @@ use aurascribe_core::lyrics::{transcribe_lyrics, LyricsFormat, DEFAULT_MODEL};
 use aurascribe_core::media::detect_mime;
 use aurascribe_core::pipeline::{run_transcription_pipeline, PipelineConfig};
 use clap::{Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
 
@@ -257,7 +259,8 @@ impl Output {
         }
         let directory = requested.as_os_str().is_empty()
             || requested.is_dir()
-            || requested.as_os_str().as_encoded_bytes().ends_with(b"/");
+            || requested.as_os_str().as_encoded_bytes().ends_with(b"/")
+            || (cfg!(windows) && requested.as_os_str().as_encoded_bytes().ends_with(b"\\"));
         let absolute = std::path::absolute(if requested.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -421,6 +424,9 @@ async fn main() -> Result<()> {
             if let Some(ap) = &res.audio_path {
                 eprintln!("Saved MP3 audio to {}", ap.display());
             }
+            if !matches!(destination, Output::Inline) {
+                maybe_print_star_tip();
+            }
         }
         Commands::Lyrics {
             input,
@@ -459,6 +465,9 @@ async fn main() -> Result<()> {
             if let Some(path) = res.audio_path {
                 eprintln!("Saved MP3 audio to {}", path.display());
             }
+            if !matches!(destination, Output::Inline) {
+                maybe_print_star_tip();
+            }
         }
         Commands::Analyze {
             input,
@@ -473,6 +482,7 @@ async fn main() -> Result<()> {
                 .analyze_audio(&bytes, mime, &question, &model)
                 .await?;
             println!("{ans}");
+            maybe_print_star_tip();
         }
         Commands::Search {
             index,
@@ -508,6 +518,7 @@ async fn main() -> Result<()> {
                         h.document_id, h.chunk_index, h.score, h.speaker, snippet
                     );
                 }
+                maybe_print_star_tip();
             }
         }
         Commands::Mcp => {
@@ -515,6 +526,77 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+const STAR_PROMPT_AFTER_RUNS: u32 = 3;
+const REPO_URL: &str = "https://github.com/aunysillyme-dev/aurascribe";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct CliState {
+    runs: u32,
+    prompted: bool,
+}
+
+fn cli_state_path() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".cache")))
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    }?;
+    Some(base.join("aurascribe").join("cli-state.json"))
+}
+
+fn star_prompt_disabled() -> bool {
+    if std::env::var_os("CI").is_some() {
+        return true;
+    }
+    match std::env::var("AURASCRIBE_NO_STAR_PROMPT") {
+        Ok(val) => {
+            let trimmed = val.trim();
+            !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+        }
+        Err(_) => false,
+    }
+}
+
+fn record_run_and_should_prompt(state_path: &Path) -> bool {
+    let mut state = std::fs::read_to_string(state_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<CliState>(&raw).ok())
+        .unwrap_or_default();
+    if state.prompted {
+        return false;
+    }
+    state.runs = state.runs.saturating_add(1);
+    let should_prompt = state.runs >= STAR_PROMPT_AFTER_RUNS;
+    if should_prompt {
+        state.prompted = true;
+    }
+    if let Some(parent) = state_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(encoded) = serde_json::to_string(&state) {
+        let _ = std::fs::write(state_path, encoded);
+    }
+    should_prompt
+}
+
+fn maybe_print_star_tip() {
+    if star_prompt_disabled() || !std::io::stderr().is_terminal() {
+        return;
+    }
+    let Some(state_path) = cli_state_path() else {
+        return;
+    };
+    if record_run_and_should_prompt(&state_path) {
+        eprintln!(
+            "Tip: If AuraScribe saved you time, a GitHub star helps others find it: {REPO_URL}"
+        );
+    }
 }
 
 fn write_lyrics(
@@ -765,5 +847,16 @@ mod tests {
             .unwrap()
             .path("ignored")
             .is_none());
+    }
+
+    #[test]
+    fn star_prompt_triggers_once_on_third_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("aurascribe/cli-state.json");
+        assert!(!record_run_and_should_prompt(&state));
+        assert!(!record_run_and_should_prompt(&state));
+        assert!(record_run_and_should_prompt(&state));
+        assert!(!record_run_and_should_prompt(&state));
+        assert!(!record_run_and_should_prompt(&state));
     }
 }

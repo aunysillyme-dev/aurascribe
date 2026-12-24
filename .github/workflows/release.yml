@@ -158,8 +158,46 @@ jobs:
             aurascribe-x86_64-apple-darwin.tar.gz
             aurascribe-x86_64-apple-darwin.tar.gz.sha256
 
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build Windows x64 release binary
+        shell: pwsh
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          $ver = (& target\x86_64-pc-windows-msvc\release\aurascribe.exe --version).Trim()
+          if ($ver -ne "aurascribe ${{ needs.prepare.outputs.version }}") {
+            throw "Unexpected version output: $ver"
+          }
+      - name: Package zip and SHA256 checksum
+        shell: pwsh
+        run: |
+          $file = "aurascribe-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path target\x86_64-pc-windows-msvc\release\aurascribe.exe -DestinationPath $file -Force
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$PWD\$file.sha256", "$hash  $file`n")
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: aurascribe-x86_64-pc-windows-msvc.zip
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          make_latest: "false"
+          files: |
+            aurascribe-x86_64-pc-windows-msvc.zip
+            aurascribe-x86_64-pc-windows-msvc.zip.sha256
+
   mark-latest:
-    needs: [prepare, build-linux, build-macos]
+    needs: [prepare, build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -180,7 +218,7 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
 
   npm-publish:
-    needs: [prepare, build-linux, build-macos, mark-latest]
+    needs: [prepare, build-linux, build-macos, build-windows, mark-latest]
     runs-on: ubuntu-latest
     permissions:
       contents: read

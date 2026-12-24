@@ -41,6 +41,13 @@ jobs:
           toolchain: "1.89.0"
       - run: cargo check --workspace --locked
 
+  windows-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --workspace --locked
+
   web:
     runs-on: ubuntu-latest
     defaults:

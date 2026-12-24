@@ -1,7 +1,7 @@
 {
   "name": "aurascribe",
   "displayName": "AuraScribe",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "description": "Transcribe audio and video with speaker names, sync song lyrics, analyze audio and search transcripts with Gemini.",
   "logo": "assets/logo.svg",
   "author": "Auny (@AunySillyMe)",

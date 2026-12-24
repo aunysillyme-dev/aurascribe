@@ -5,9 +5,11 @@ import { readKey, saveKey } from '../src/KeySettings'
 import { activeLine } from '../src/Lyrics'
 import { canSearchHybrid, passagesWithOrigins } from '../src/Search'
 import { SpeechResult, terms } from '../src/Speech'
+import { hasSeenStarPrompt, markStarPromptSeen } from '../src/StarToast'
 import { processChunks } from '../src/jobs'
-import { buildTranscript } from '../src/lib/format'
+import { buildTranscript, timedLines } from '../src/lib/format'
 import { searchTranscript } from '../src/lib/search'
+import { createSampleSession } from '../src/sample'
 import { checkFile } from '../src/workspace'
 
 afterEach(() => vi.unstubAllGlobals())
@@ -144,4 +146,30 @@ it('syncs lyrics during playback, backward seeks and gaps', () => {
     { start_ms: 1000, end_ms: 2200, text: 'Second', section: 'Verse' },
   ]
   expect([0, 0.12, 0.9, 1.1, 0.4, 2.2].map(time => activeLine(lines, time))).toEqual([-1, 0, -1, 1, 0, -1])
+})
+
+it('creates a valid playable sample with searchable speech and timed lyrics', async () => {
+  const sample = createSampleSession()
+  expect(checkFile(sample.file)).toBe('')
+  const header = new TextDecoder().decode(new Uint8Array(await sample.file.slice(0, 4).arrayBuffer()))
+  expect(header).toBe('RIFF')
+  const transcript = buildTranscript('Launch-Space-Sample', sample.file.name, sample.chunks, sample.candidates)
+  const passages = passagesWithOrigins(transcript)
+  const hits = searchTranscript(passages, 'SQLite', { speaker: 'Sam' })
+  expect(hits.length).toBeGreaterThan(0)
+  expect(timedLines(sample.song).length).toBe(4)
+})
+
+it('shows the GitHub star prompt only once and handles blocked storage', () => {
+  const values = new Map<string, string>()
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+  })
+  expect(hasSeenStarPrompt()).toBe(false)
+  markStarPromptSeen()
+  expect(hasSeenStarPrompt()).toBe(true)
+
+  vi.stubGlobal('localStorage', { getItem() { throw new Error('Blocked') } })
+  expect(hasSeenStarPrompt()).toBe(true)
 })
