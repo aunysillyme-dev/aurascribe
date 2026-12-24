@@ -42,7 +42,7 @@ export function Exports({ files, mp3, busy, timed = true }: {
     <Copy label="Copy Markdown" text={files[0][1]()} />
     <span>Download</span>
     {files.map(([name, render]) => <button type="button" key={name} title={name}
-      disabled={!timed && /\.(lrc|srt)$/i.test(name)}
+      disabled={!timed && /\.(lrc|srt|vtt)$/i.test(name)}
       onClick={() => download(name, new Blob([render()], { type: 'text/plain;charset=utf-8' }))}>
       {name.slice(name.lastIndexOf('.'))}
     </button>)}

@@ -9,6 +9,11 @@ const sources = {
   Vimeo: 'https://vimeo.com/VIDEO_ID',
   'Podcast RSS': 'https://example.org/episode.mp3',
 }
+const installers = {
+  'macOS / Linux': 'curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash',
+  'Windows (PowerShell)': 'irm https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.ps1 | iex',
+  'npm (macOS / Linux / Windows)': 'npx aurascribe --help',
+}
 const plugins = {
   'Claude Code': 'claude', Antigravity: 'antigravity', 'OpenAI Codex': 'openai', Hermes: 'hermes',
 }
@@ -17,7 +22,14 @@ export function Help() {
   return <footer>
     <section id="cli" aria-labelledby="cli-title">
       <h2 id="cli-title">Transcribe a link with the CLI</h2>
-      <p>Install Node.js, FFmpeg and yt-dlp. Set <code>GEMINI_API_KEY</code> in your terminal, then replace the example URL with a replay or video you can access. For podcast RSS, copy an episode’s audio enclosure URL, not the feed itself.</p>
+      <p>Install the standalone Rust binary or run with Node.js 18+. Install FFmpeg and yt-dlp, set <code>GEMINI_API_KEY</code> in your terminal, then pass any local file or supported URL. For podcast RSS, copy an episode’s audio enclosure URL, not the feed itself.</p>
+      <details>
+        <summary>Install the standalone CLI (macOS, Linux, Windows)</summary>
+        {Object.entries(installers).map(([name, command]) => <div className="command" key={name}>
+          <code>{command}</code>
+          <Copy label={`Copy ${name} install`} text={command} />
+        </div>)}
+      </details>
       <details>
         <summary>Commands for X Spaces, YouTube, Loom, Vimeo and podcast RSS</summary>
         {Object.entries(sources).map(([name, url]) => {
