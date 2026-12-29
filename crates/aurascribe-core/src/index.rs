@@ -28,7 +28,21 @@ pub struct TranscriptIndex {
 }
 
 impl TranscriptIndex {
+    /// Open an index for writing, creating it if it is missing. Only the owner can read it.
     pub fn open(path: &Path) -> Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                check_owner(path)?;
+                #[cfg(unix)]
+                make_private(path)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "
@@ -95,10 +109,8 @@ impl TranscriptIndex {
                     path.display()
                 )
             })?;
-        conn.prepare(
-            "SELECT c.embedding_dim FROM chunks c JOIN documents d ON d.id = c.document_id LIMIT 0",
-        )
-        .with_context(|| format!("Invalid transcript index: {}", path.display()))?;
+        check_tables(&conn)
+            .with_context(|| format!("Invalid transcript index: {}", path.display()))?;
         Ok(Self {
             has_times: has_times(&conn)?,
             conn,
@@ -331,6 +343,48 @@ impl TranscriptIndex {
     }
 }
 
+fn check_tables(conn: &Connection) -> rusqlite::Result<()> {
+    conn.prepare(
+        "SELECT c.embedding_dim, f.rowid FROM chunks c
+         JOIN documents d ON d.id = c.document_id
+         JOIN chunks_fts f ON f.rowid = c.id LIMIT 0",
+    )
+    .map(drop)
+}
+
+/// Accept an empty database or an AuraScribe index. Check through a read-only
+/// connection because even the switch to WAL changes another program's file.
+fn check_owner(path: &Path) -> Result<()> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tables: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        tables == 0 || check_tables(&conn).is_ok(),
+        "{} belongs to another program and was left unchanged. Choose a new file name or an index created by AuraScribe.",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Remove access by other users from an index and the files SQLite keeps beside it.
+#[cfg(unix)]
+fn make_private(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.canonicalize()?.into_os_string();
+        file.push(suffix);
+        if let Ok(meta) = std::fs::metadata(&file) {
+            let mode = meta.permissions().mode() & 0o600;
+            // A shared index can belong to someone else. It stays usable.
+            let _ = std::fs::set_permissions(&file, PermissionsExt::from_mode(mode));
+        }
+    }
+    Ok(())
+}
+
 fn has_times(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT count(*) = 2 FROM pragma_table_info('chunks')
@@ -454,8 +508,10 @@ fn f32_to_bytes(v: &[f32]) -> Vec<u8> {
 }
 
 fn bytes_to_f32(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    b.as_chunks()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect()
 }
 
@@ -539,6 +595,55 @@ mod tests {
             .unwrap();
         assert!(TranscriptIndex::open_read_only(&path).is_err());
         assert!(other.prepare("SELECT * FROM chunks").is_err());
+    }
+
+    #[test]
+    fn a_foreign_database_is_refused_byte_for_byte_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, schema) in [
+            ("app.db", "CREATE TABLE unrelated (i INTEGER);"),
+            (
+                "documents.db",
+                "CREATE TABLE documents (id INTEGER); CREATE TABLE chunks (id INTEGER, document_id INTEGER);",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            let other = Connection::open(&path).unwrap();
+            other.execute_batch(schema).unwrap();
+            drop(other);
+            let before = std::fs::read(&path).unwrap();
+            let error = TranscriptIndex::open(&path).err().unwrap().to_string();
+            assert!(error.contains("Choose a new file name"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_indexes_are_readable_by_the_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.db");
+        let _open = TranscriptIndex::open(&path).unwrap();
+        let files = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|f| f.unwrap().path())
+        };
+        let all_private =
+            || files().all(|f| f.metadata().unwrap().permissions().mode() & 0o777 == 0o600);
+        assert!(all_private());
+        assert_eq!(files().count(), 3);
+
+        // An index from an earlier release becomes private when it is next written.
+        for file in files() {
+            std::fs::set_permissions(file, PermissionsExt::from_mode(0o644)).unwrap();
+        }
+        TranscriptIndex::open_read_only(&path).unwrap();
+        assert!(!all_private());
+        TranscriptIndex::open(&path).unwrap();
+        assert!(all_private());
     }
 
     #[test]

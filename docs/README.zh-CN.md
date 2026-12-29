@@ -36,7 +36,7 @@
 
 ### 1. 网页版（10 秒免配置体验）
 
-打开 **[aurascribe.aunysillyme.dev](https://aurascribe.aunysillyme.dev)**，点击 **Try sample** 即可在无需 API Key 的情况下直接体验说话人改名、关键词检索与歌词点击跳转。处理自己的音视频时再填入 Gemini API Key，浏览器会直接将音频发给 Gemini，不经过第三方中转服务器。
+打开 **[aurascribe.aunysillyme.dev](https://aurascribe.aunysillyme.dev)**，点击 **Play the sample** 即可在无需 API Key 的情况下直接体验说话人改名、关键词检索与歌词点击跳转。处理自己的音视频时再填入 Gemini API Key，浏览器会直接将音频发给 Gemini，不经过第三方中转服务器。
 
 ### 2. 命令行与单文件二进制（macOS / Linux / Windows）
 
@@ -50,12 +50,12 @@ npx aurascribe transcribe interview.mp4 --speakers "主持人,嘉宾" --out tran
 
 ```bash
 # macOS 与 Linux
-curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash
+curl -fsSL https://aurascribe.aunysillyme.dev/install.sh | bash
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.ps1 | iex
+irm https://aurascribe.aunysillyme.dev/install.ps1 | iex
 ```
 
 配置你的 Gemini API Key（可在 Google AI Studio 免费或付费获取）即可开始转写：

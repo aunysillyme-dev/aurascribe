@@ -1,0 +1,9 @@
+@font-face { font-family: Madefor; src: url(/madefor.woff2) format("woff2"); font-weight: 400 800; font-display: swap; }
+:root { color-scheme: dark; background: #0b0c0d; }
+body { margin: 0; color: #eeece8; font: 400 18px/1.55 Madefor, system-ui, sans-serif; }
+main { min-height: 100svh; box-sizing: border-box; padding: 24px clamp(16px, 8vw, 120px); display: flex; flex-direction: column; justify-content: center; align-items: flex-start; }
+h1 { margin: 26px 0 0; font-size: clamp(42px, 7vw, 96px); line-height: 1; letter-spacing: -.035em; text-wrap: balance; }
+p { margin: 18px 0 28px; color: #b9b7b2; }
+a { display: inline-flex; align-items: center; min-height: 52px; padding: 0 24px; background: #eeece8; color: #0b0c0d; font-weight: 700; text-decoration: none; }
+a:hover { background: #fff; }
+a:focus-visible { outline: 3px solid #eeece8; outline-offset: 4px; }

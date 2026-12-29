@@ -1,5 +1,6 @@
+import { provenSpeakers } from './names'
 import { cleanSpeaker, distinctTerms, turnStamp, timestampSeconds } from './format'
-import type { AudioChunk, Lyrics, TranscribedChunk, TranscribeOptions, Turn, Word } from './types'
+import type { AudioChunk, Lyrics, TranscribedChunk, TranscribeOptions, Turn, VideoLink, Word } from './types'
 
 const analysisModels = ['gemini-4-hydrogen', 'gemini-3.5-flash', 'gemini-2.5-flash']
 const embeddingModel = 'gemini-embedding-001'
@@ -28,14 +29,14 @@ function parseJson(text: string): unknown {
 
 async function request(
   key: string, operation: 'interactions' | 'generateContent' | 'batchEmbedContents',
-  models: string[], body: JsonObject, signal?: AbortSignal,
+  models: string[], body: JsonObject, signal?: AbortSignal, video = false,
 ) {
   const apiKey = key.trim()
   if (!/^[!-~]+$/.test(apiKey)) throw new Error('Enter a valid Gemini API key.')
   for (const model of models) {
     const transcribing = operation === 'interactions'
     const path = transcribing ? operation : `models/${model}:${operation}`
-    const deadline = AbortSignal.timeout(180_000)
+    const deadline = AbortSignal.timeout(video ? 600_000 : 180_000)
     const combined = signal ? AbortSignal.any([signal, deadline]) : deadline
     let status: number
     let result: unknown
@@ -65,7 +66,9 @@ async function request(
     }
     if ([403, 404, 429, 500, 502, 503].includes(status) && model !== models.at(-1)) continue
     let hint = ''
-    if (status === 429) hint = ' Check your quota or try again later.'
+    if (video && [400, 403, 404].includes(status)) {
+      hint = ' Check that the video is public and not a live stream, and that your API key works. Private and unlisted videos cannot be read.'
+    } else if (status === 429) hint = ' Check your quota or try again later.'
     else if (status === 413 || (status === 400 && transcribing)) {
       hint = ' Check the audio format and duration. For speaker labels, use clips up to 15 minutes or split the recording with the AuraScribe CLI.'
     } else if ([400, 401, 403].includes(status)) hint = ' Check the API key and model access.'
@@ -210,32 +213,31 @@ export async function attributeSpeakers(
   const names = distinctTerms(speakers.map(cleanSpeaker))
   if (!names.length || !detected.length) return {}
   const excerpt = turns.map(t => `${t.speaker}: ${t.text}`).join('\n')
-  const prompt = `Map speaker labels in this transcript segment to real names from the candidate list.
+  const prompt = `Find proof of who is speaking in this transcript. Each label is one voice.
 Context: ${title}
-Candidate names: ${JSON.stringify(names)}
-Detected labels: ${JSON.stringify(detected)}
+Candidate names (some may not speak at all): ${JSON.stringify(names)}
+Labels: ${JSON.stringify(detected)}
 
-Transcript excerpt:
-${new TextDecoder().decode(new TextEncoder().encode(excerpt).subarray(0, 10000), { stream: true })}
+Proof is one of these:
+1. The voice says its own name, such as "I'm Lee".
+2. Another voice calls it by name, and it answers in the next turn.
+A topic, a style of speech, a guess or a name mentioned in passing is not proof.
 
-Return ONLY a single JSON object (NOT a JSON array) mapping every detected label to: the exact candidate name if high confidence, "Likely <candidate name>" if medium confidence, or "<label> (unconfirmed)" if unsure. Never invent names.`
+Transcript:
+${new TextDecoder().decode(new TextEncoder().encode(excerpt).subarray(0, 30000), { stream: true })}
+
+Return ONLY a JSON object with every label. Its value is {"name": "<exact candidate name>", "quote": "<the words that prove it, copied exactly, including the name>"}, or null without proof.`
   const { data } = await request(apiKey, 'generateContent',
-    ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-4-hydrogen'], {
+    ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'], {
       contents: [{ parts: [{ text: prompt }] }],
       generationConfig: { temperature: 0, responseMimeType: 'application/json' },
     }, signal)
   const parsed = parseJson(generated(data))
-  let map = object(Array.isArray(parsed) && parsed.length === 1 ? parsed[0] : parsed)
-  if (Object.keys(map).length === 1 && typeof map.speakers === 'object') map = object(map.speakers)
-  if (Object.keys(map).length !== detected.length) invalidOutput()
-  return Object.fromEntries(detected.map(label => {
-    const name = map[label]
-    if (typeof name !== 'string' || /\p{Cc}/u.test(name) ||
-      !(name === `${label} (unconfirmed)` || names.some(n => name === n || name === `Likely ${n}`))) {
-      invalidOutput()
-    }
-    return [label, name]
-  }))
+  const claims = object(Array.isArray(parsed) && parsed.length === 1 ? parsed[0] : parsed)
+  if (Object.keys(claims).length !== detected.length || detected.some(label => !Object.hasOwn(claims, label))) {
+    invalidOutput()
+  }
+  return provenSpeakers(turns, names, claims)
 }
 
 async function transcribe(
@@ -272,14 +274,63 @@ async function transcribe(
   return result
 }
 
+function videoPart({ url }: VideoLink) {
+  return { file_data: { file_uri: url } }
+}
+
+/** Gemini opens the video itself, so times are to the second and there are no word timings. */
+export async function transcribeVideo(
+  apiKey: string, video: VideoLink, options: TranscribeOptions = {},
+): Promise<TranscribedChunk> {
+  const speakers = distinctTerms((options.speakers ?? []).map(cleanSpeaker))
+  const vocabulary = distinctTerms([...speakers, ...(options.vocabulary ?? [])]).slice(0, 1000)
+  const languages = distinctTerms(options.languageCodes ?? [])
+  const prompt = `Transcribe all speech in this video, in the original language, from the first word to the last.
+${options.mode === 'smart' ? 'Remove filler words and false starts.' : 'Keep every word as spoken.'}
+Return ONLY JSON: {"turns":[{"speaker":"Speaker 1","start":"00:05","end":"00:12","text":"Words spoken"}]}.
+Start a new turn when the speaker changes, and at least every 30 seconds. Label each distinct voice Speaker 1, Speaker 2 and so on, and keep its label throughout. Use MM:SS times, or H:MM:SS after one hour.
+Do not invent speech. Return an empty turns array if nobody speaks.${languages.length ? `
+Expected languages: ${JSON.stringify(languages)}` : ''}${vocabulary.length ? `
+Likely names and terms: ${JSON.stringify(vocabulary)}` : ''}`
+  const { data, model } = await request(apiKey, 'generateContent', analysisModels, {
+    contents: [{ parts: [{ text: prompt }, videoPart(video)] }],
+    generationConfig: { responseMimeType: 'application/json', mediaResolution: 'MEDIA_RESOLUTION_LOW' },
+  }, options.signal, true)
+  if (object(items(data.candidates)[0]).finishReason === 'MAX_TOKENS') {
+    throw new Error('This video is too long to transcribe here in one go. Use the AuraScribe CLI.')
+  }
+  const time = (value: unknown) => {
+    if (typeof value !== 'string' || !/^(?:\d+:)?\d+:\d\d$/.test(value.trim())) return invalidOutput()
+    return Math.round(timestampSeconds(value) * 1000)
+  }
+  const turns = items(object(parseJson(generated(data))).turns).map(object).flatMap((turn): Turn[] => {
+    if (typeof turn.text !== 'string') return invalidOutput()
+    const text = turn.text.replaceAll('\u2014', ' - ').trim()
+    const start = time(turn.start)
+    // Short turns can start and end within the same second.
+    return text ? [{ speaker: speakerLabel(turn.speaker), text,
+      start: turnStamp(start), end: turnStamp(Math.max(time(turn.end), start + 1000)) }] : []
+  })
+  const result: TranscribedChunk = { model, offsetSeconds: 0, turns, words: [], names: {} }
+  try {
+    result.names = await attributeSpeakers(apiKey, turns, speakers, options.title, options.signal)
+  } catch (error) {
+    if (options.signal?.aborted) throw error
+    result.warning = 'Speaker attribution failed. Review unconfirmed speakers.'
+  }
+  return result
+}
+
 export async function transcribeAudioChunk(apiKey: string, chunk: AudioChunk, options: TranscribeOptions = {}) {
   return transcribe(apiKey, chunk, await audioData(chunk), options)
 }
 
-export async function analyzeAudio(apiKey: string, chunk: AudioChunk, question: string, signal?: AbortSignal) {
+export async function analyzeAudio(apiKey: string, chunk: AudioChunk | VideoLink, question: string, signal?: AbortSignal) {
+  const video = 'url' in chunk
   const { data } = await request(apiKey, 'generateContent', analysisModels, {
-    contents: [{ parts: [{ text: question }, { inline_data: await audioData(chunk) }] }],
-  }, signal)
+    contents: [{ parts: [{ text: question }, video ? videoPart(chunk) : { inline_data: await audioData(chunk) }] }],
+    ...(video && { generationConfig: { mediaResolution: 'MEDIA_RESOLUTION_LOW' } }),
+  }, signal, video)
   return generated(data)
 }
 

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
+import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { readKey, saveKey } from '../src/KeySettings'
 import { activeLine } from '../src/Lyrics'
@@ -9,7 +10,9 @@ import { hasSeenStarPrompt, markStarPromptSeen } from '../src/StarToast'
 import { processChunks } from '../src/jobs'
 import { buildTranscript, timedLines } from '../src/lib/format'
 import { searchTranscript } from '../src/lib/search'
+import { answerTimes } from '../src/Questions'
 import { createSampleSession } from '../src/sample'
+import { speakerNames, speakerSpans, timedWords } from '../src/voice'
 import { checkFile } from '../src/workspace'
 
 afterEach(() => vi.unstubAllGlobals())
@@ -154,16 +157,29 @@ it('syncs lyrics during playback, backward seeks and gaps', () => {
   expect([0, 0.12, 0.9, 1.1, 0.4, 2.2].map(time => activeLine(lines, time))).toEqual([-1, 0, -1, 1, 0, -1])
 })
 
-it('creates a valid playable sample with searchable speech and timed lyrics', async () => {
-  const sample = createSampleSession()
+it('ships a playable sample whose words, turns and answer line up with the recording', () => {
+  const bytes = readFileSync(new URL('../public/sample.mp3', import.meta.url))
+  // MPEG audio frame sync, or an ID3 tag in front of one.
+  expect(bytes.subarray(0, 3).toString() === 'ID3' || (bytes[0] === 0xff && bytes[1] >= 0xe0)).toBe(true)
+  const sample = createSampleSession(new Blob([bytes]))
   expect(checkFile(sample.file)).toBe('')
-  const header = new TextDecoder().decode(new Uint8Array(await sample.file.slice(0, 4).arrayBuffer()))
-  expect(header).toBe('RIFF')
-  const transcript = buildTranscript('Launch-Space-Sample', sample.file.name, sample.chunks, sample.candidates)
-  const passages = passagesWithOrigins(transcript)
-  const hits = searchTranscript(passages, 'SQLite', { speaker: 'Sam' })
-  expect(hits.length).toBeGreaterThan(0)
+  const transcript = buildTranscript('Harbor interview', sample.file.name, sample.chunks, sample.candidates)
+  const turns = transcript.parts[0].turns
+  expect(speakerNames(turns)).toEqual(['Maya', 'Sam'])
+  expect(timedWords(turns, sample.chunks[0].words).flat().every(word => word.start !== undefined)).toBe(true)
+  const hits = searchTranscript(passagesWithOrigins(transcript), 'harbor', { speaker: 'Sam' })
+  expect(hits.length).toBe(1)
   expect(timedLines(sample.song).length).toBe(4)
+  const [time] = answerTimes(sample.answer)
+  const spans = speakerSpans(turns)
+  expect(time).toBeGreaterThan(spans[2].end - 1)
+  expect(time).toBeLessThan(spans[3].end)
+})
+
+it('links answer times only when they match the whole recording', () => {
+  const text = 'It turns at 1:05, then again at 01:02:03.'
+  expect(answerTimes({ question: '', text })).toEqual([65, 3723])
+  expect(answerTimes({ question: '', text, parts: 2 })).toEqual([])
 })
 
 it('shows the GitHub star prompt only once and handles blocked storage', () => {

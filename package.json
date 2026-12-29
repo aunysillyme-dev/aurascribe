@@ -1,6 +1,6 @@
 {
   "name": "aurascribe",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Free, BYO-key alternative to Otter, Whisper scripts, and manual LRC tools: speaker-named transcripts, synced song lyrics, local SQLite search, web app, Rust CLI, and MCP server.",
   "license": "MIT",
   "author": "Auny (@AunySillyMe)",
@@ -26,8 +26,6 @@
     "CHANGELOG.md",
     "SECURITY.md",
     "llms.txt",
-    "AGENTS.md",
-    "CLAUDE.md",
     "docs/*.md",
     "!docs/README.zh-CN.md",
     "docs/readme/*.svg",

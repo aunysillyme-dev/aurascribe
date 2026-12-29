@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Icon } from './Icon'
 
-export function Copy({ label, text }: { label: string; text: string }) {
+export function Copy({ label, text, spoken }: { label: string; text: string; spoken?: string }) {
   const [message, setMessage] = useState('')
   const timer = useRef<number>(undefined)
   useEffect(() => () => clearTimeout(timer.current), [])
@@ -16,7 +16,7 @@ export function Copy({ label, text }: { label: string; text: string }) {
     timer.current = window.setTimeout(() => setMessage(''), 3500)
   }
   return <span className="copy">
-    <button type="button" onClick={copy}><Icon name="copy" />{label}</button>
+    <button type="button" className="plain" aria-label={spoken} onClick={copy}><Icon name="copy" />{label}</button>
     <span role="status">{message}</span>
   </span>
 }
@@ -32,20 +32,31 @@ export function download(filename: string, blob: Blob) {
   window.setTimeout(() => URL.revokeObjectURL(link.href), 30_000)
 }
 
-export function Exports({ files, mp3, busy, timed = true }: {
+const isCaption = (name: string) => /\.(lrc|srt|vtt)$/i.test(name)
+
+export function Exports({ files, mp3, busy, timed = true, children }: {
   files: [string, () => string][]
-  mp3: () => void
+  /** Absent when there is no audio file to convert. */
+  mp3?: () => void
   busy: boolean
   timed?: boolean
+  children?: ReactNode
 }) {
-  return <div className="actions exports" role="group" aria-label="Export">
+  const buttons = (group: typeof files) => group.map(([name, render]) => <button type="button" className="plain"
+    key={name} title={name} disabled={!timed && isCaption(name)}
+    onClick={() => download(name, new Blob([render()], { type: 'text/plain;charset=utf-8' }))}>
+    {name.slice(name.lastIndexOf('.'))}
+  </button>)
+  return <>
     <Copy label="Copy Markdown" text={files[0][1]()} />
-    <span>Download</span>
-    {files.map(([name, render]) => <button type="button" key={name} title={name}
-      disabled={!timed && /\.(lrc|srt|vtt)$/i.test(name)}
-      onClick={() => download(name, new Blob([render()], { type: 'text/plain;charset=utf-8' }))}>
-      {name.slice(name.lastIndexOf('.'))}
-    </button>)}
-    <button type="button" disabled={busy} onClick={mp3}>.mp3</button>
-  </div>
+    <details className="exports">
+      <summary><Icon name="download" />Export</summary>
+      <div role="group" aria-label="Export">
+        <div><span>Document</span>{buttons(files.filter(([name]) => !isCaption(name)))}</div>
+        <div><span>Captions</span>{buttons(files.filter(([name]) => isCaption(name)))}</div>
+        {mp3 && <div><span>Audio</span><button type="button" className="plain" disabled={busy} onClick={mp3}>.mp3</button></div>}
+        {children}
+      </div>
+    </details>
+  </>
 }

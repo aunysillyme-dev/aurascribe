@@ -1,10 +1,12 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;
+use regex::Regex;
 use reqwest::{header::HeaderValue, Client};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::format::{parse_raw_turns, Turn};
 use crate::lyrics::{Lyrics, Word, LYRICS_PROMPT};
 use crate::media::MAX_INLINE_BYTES;
 
@@ -19,6 +21,19 @@ fn configured_timeout(name: &str, default: u32) -> Result<Duration> {
     }
     .with_context(|| format!("{name} must be a positive number of seconds"))?;
     Ok(Duration::from_secs(seconds.into()))
+}
+
+/// Accept a plain model name. It becomes part of the request path.
+pub fn check_model(model: &str) -> Result<()> {
+    ensure!(
+        model.len() <= 100
+            && model.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "Invalid model name. Use up to 100 letters, digits, dots, underscores and hyphens, such as gemini-4-hydrogen."
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +110,9 @@ impl GeminiClient {
         models: &[(&'a str, u32)],
         mut body: Value,
     ) -> Result<(Value, &'a str)> {
+        for (model, _) in models {
+            check_model(model)?;
+        }
         let name = match operation {
             Operation::Transcribe => "transcribe",
             Operation::Attribute => "speaker attribution",
@@ -260,16 +278,11 @@ impl GeminiClient {
         if detected_speakers.is_empty() || candidate_names.is_empty() {
             return Ok(HashMap::new());
         }
-        let prompt = format!(
-            "Map speaker labels in this transcript segment to real names from the candidate list.\n\
-             Context: {context_hint}\n\
-             Candidate names: {}\n\
-             Detected labels: {}\n\n\
-             Transcript excerpt:\n{}\n\n\
-             Return ONLY a single JSON object (NOT a JSON array) mapping every detected label to: the exact candidate name if high confidence, \"Likely <candidate name>\" if medium confidence, or \"<label> (unconfirmed)\" if unsure. Never invent names.",
-            json!(candidate_names),
-            json!(detected_speakers),
-            truncate_at_char_boundary(transcript_excerpt, 10000)
+        let prompt = speaker_proof_prompt(
+            context_hint,
+            candidate_names,
+            detected_speakers,
+            truncate_at_char_boundary(transcript_excerpt, 30_000),
         );
         let body = json!({
             "contents": [{"parts": [{"text": prompt}]}],
@@ -279,14 +292,16 @@ impl GeminiClient {
             }
         });
         let models = [
+            ("gemini-4-hydrogen", 1),
             ("gemini-3.5-flash-lite", 1),
             ("gemini-2.5-flash", 1),
-            ("gemini-4-hydrogen", 1),
         ];
         let (response, model) = self.post(Operation::Attribute, &models, body).await?;
         let text = generated_text(&response)
             .with_context(|| format!("Empty Gemini speaker attribution response ({model})"))?;
-        validated_speaker_map(&text, detected_speakers, candidate_names)
+        let claims = parse_speaker_claims(&text, detected_speakers)?;
+        let turns = parse_raw_turns(transcript_excerpt);
+        Ok(proven_speakers(&turns, candidate_names, &claims))
     }
 
     pub async fn analyze_audio(
@@ -635,57 +650,148 @@ fn extract_interaction_text(v: &Value) -> Option<String> {
     saw_output.then(|| lines.join("\n"))
 }
 
-pub fn parse_speaker_map_json(raw: &str) -> Option<HashMap<String, String>> {
-    let value: Value = serde_json::from_str(raw).ok()?;
-    let object = match &value {
-        Value::Array(items) if items.len() == 1 => items[0].as_object()?,
-        _ => value.as_object()?,
-    };
-    let object = match object.get("speakers") {
-        Some(inner) if object.len() == 1 && inner.is_object() => inner.as_object()?,
-        _ => object,
-    };
-    let mut map = HashMap::new();
-    for (label, value) in object {
-        let name = value.as_str()?;
-        if label.trim().is_empty()
-            || name.trim().is_empty()
-            || label.chars().chain(name.chars()).any(char::is_control)
-        {
-            return None;
-        }
-        map.insert(label.clone(), name.to_string());
-    }
-    (!map.is_empty()).then_some(map)
+fn speaker_proof_prompt(context: &str, names: &[String], labels: &[String], text: &str) -> String {
+    format!(
+        r#"Find proof of who is speaking in this transcript. Each label is one voice.
+Context: {context}
+Candidate names (some may not speak at all): {}
+Labels: {}
+
+Proof is one of these:
+1. The voice says its own name, such as "I'm Lee".
+2. Another voice calls it by name, and it answers in the next turn.
+A topic, a style of speech, a guess or a name mentioned in passing is not proof.
+
+Transcript:
+{text}
+
+Return ONLY a JSON object with every label. Its value is {{"name": "<exact candidate name>", "quote": "<the words that prove it, copied exactly, including the name>"}}, or null without proof."#,
+        json!(names),
+        json!(labels),
+    )
 }
 
-fn validated_speaker_map(
-    raw: &str,
-    detected: &[String],
+type Claims = HashMap<String, Option<(String, String)>>;
+
+/// Reads the name and quote claimed for every detected label.
+fn parse_speaker_claims(raw: &str, detected: &[String]) -> Result<Claims> {
+    let value: Value =
+        serde_json::from_str(raw).context("Invalid Gemini speaker attribution JSON")?;
+    let object = match &value {
+        Value::Array(items) if items.len() == 1 => items[0].as_object(),
+        _ => value.as_object(),
+    }
+    .context("Invalid Gemini speaker attribution JSON")?;
+    ensure!(
+        object.len() == detected.len() && detected.iter().all(|label| object.contains_key(label)),
+        "Gemini speaker attribution does not match the detected labels"
+    );
+    Ok(object
+        .iter()
+        .map(|(label, claim)| {
+            let field = |key: &str| claim[key].as_str().map(str::to_owned);
+            (label.clone(), field("name").zip(field("quote")))
+        })
+        .collect())
+}
+
+/// Lowercase words separated by single spaces, without punctuation.
+fn plain_words(text: &str) -> String {
+    text.to_lowercase()
+        .replace(['\'', '\u{2019}'], "")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Keeps a name only when the transcript contains its proof. A voice that says
+/// its own name is confirmed. A voice that answers to a name is likely.
+/// Everyone else stays unconfirmed, because a wrong name is worse than none.
+fn proven_speakers(
+    turns: &[Turn],
     candidates: &[String],
-) -> Result<HashMap<String, String>> {
-    let map = parse_speaker_map_json(raw).context("Invalid Gemini speaker attribution JSON")?;
-    for label in detected {
-        ensure!(
-            map.contains_key(label),
-            "Gemini speaker attribution is missing a detected label"
-        );
+    claims: &Claims,
+) -> HashMap<String, String> {
+    let names: Vec<String> = candidates.iter().map(|name| plain_words(name)).collect();
+    let mut proven: HashMap<&str, (usize, bool)> = HashMap::new();
+    for (label, claim) in claims {
+        let Some((name, quote)) = claim else { continue };
+        let Some(index) = candidates.iter().position(|candidate| candidate == name) else {
+            continue;
+        };
+        if let Some(own) = speaker_proof(turns, label, &names, index, &plain_words(quote)) {
+            proven.insert(label, (index, own));
+        }
     }
-    for (label, name) in &map {
-        ensure!(
-            detected.contains(label),
-            "Gemini speaker attribution returned an unknown label"
-        );
-        let matches_candidate = candidates.iter().any(|candidate| {
-            !candidate.trim().is_empty()
-                && (name == candidate || name.strip_prefix("Likely ") == Some(candidate.as_str()))
-        });
-        ensure!(
-            matches_candidate || *name == format!("{label} (unconfirmed)"),
-            "Gemini speaker attribution returned a name outside the candidate list"
-        );
+    claims
+        .keys()
+        .map(|label| {
+            // Two voices cannot share one name.
+            let only = proven.get(label.as_str()).filter(|(index, _)| {
+                proven.values().filter(|(other, _)| other == index).count() == 1
+            });
+            let name = match only {
+                Some((index, true)) => candidates[*index].clone(),
+                Some((index, false)) => format!("Likely {}", candidates[*index]),
+                None => format!("{label} (unconfirmed)"),
+            };
+            (label.clone(), name)
+        })
+        .collect()
+}
+
+/// `Some(true)` when the voice introduces itself, `Some(false)` when it answers to the name.
+fn speaker_proof(
+    turns: &[Turn],
+    label: &str,
+    names: &[String],
+    index: usize,
+    quote: &str,
+) -> Option<bool> {
+    let name = &names[index];
+    // Part of a name counts only when no other candidate shares it.
+    let keys: Vec<&str> = std::iter::once(name.as_str())
+        .chain(name.split(' ').filter(|word| {
+            word.chars().count() > 1
+                && !names
+                    .iter()
+                    .enumerate()
+                    .any(|(other, name)| other != index && name.split(' ').any(|w| w == *word))
+        }))
+        .filter(|key| !key.is_empty())
+        .collect();
+    let unspaced = |key: &str| key.chars().any(|c| ('\u{3040}'..='\u{d7af}').contains(&c));
+    let has = |text: &str, key: &str| {
+        format!(" {text} ").contains(&format!(" {key} ")) || (unspaced(key) && text.contains(key))
+    };
+    if !keys.iter().any(|key| has(quote, key)) {
+        return None;
     }
-    Ok(map)
+    let keys = keys
+        .iter()
+        .map(|key| regex::escape(key))
+        .collect::<Vec<_>>();
+    let own = Regex::new(&format!(
+        "(?:^| )(?:i am|im|my name is|my names|soy|me llamo|mi nombre es|je suis|je mappelle|ich bin|ich heiße|mein name ist|eu sou|meu nome é|sono|mi chiamo|我是|我叫|私は|저는) ?(?:(?:your|the|a|host|dr|doctor|professor|mr|mrs|ms) ){{0,2}}(?:{})",
+        keys.join("|")
+    ))
+    .ok()?;
+    let mut answers = false;
+    for (at, turn) in turns.iter().enumerate() {
+        if !plain_words(&turn.text).contains(quote) {
+            continue;
+        }
+        if turn.speaker == label {
+            if own.is_match(quote) {
+                return Some(true);
+            }
+        } else {
+            let next = turns[at..].iter().find(|next| next.speaker != turn.speaker);
+            answers |= next.is_some_and(|next| next.speaker == label);
+        }
+    }
+    answers.then_some(false)
 }
 
 #[cfg(test)]
@@ -837,9 +943,17 @@ mod tests {
         ])
         .await;
         let input = source.to_str().unwrap();
-        let md = transcribe_lyrics(&client, input, LyricsFormat::Md, "custom", None, |_, _| {})
-            .await
-            .unwrap();
+        let md = transcribe_lyrics(
+            &client,
+            input,
+            LyricsFormat::Md,
+            "custom",
+            None,
+            true,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
         assert_eq!(md.default_filename, "Song Lyrics.md");
         assert!(md.rendered.contains("[Verse 1]\n\nHi  \nAgain"));
         assert_eq!(md.models, ["custom"]);
@@ -850,6 +964,7 @@ mod tests {
             LyricsFormat::Md,
             "custom",
             Some(dir.path()),
+            true,
             |_, _| {}
         )
         .await
@@ -864,6 +979,7 @@ mod tests {
             LyricsFormat::Lrc,
             crate::lyrics::DEFAULT_MODEL,
             Some(dir.path()),
+            true,
             |done, total| assert_eq!((done, total), (1, 1)),
         )
         .await
@@ -1025,6 +1141,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_names_cannot_change_the_request_path() {
+        // The fixture server is closed, so a request would report a connection error.
+        let (client, requests) = fixtures(vec![]).await;
+        requests.await.unwrap();
+        let long = "m".repeat(101);
+        for model in [
+            "../../x?y",
+            "",
+            "-m",
+            ".m",
+            "a/b",
+            "a b",
+            "a%2e",
+            "é",
+            &long,
+        ] {
+            let error = client
+                .analyze_audio(b"sample", "audio/mp3", "tone?", model)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Invalid model name"), "{model}");
+        }
+        for model in ["gemini-3.5-flash", "A_1", &long[1..]] {
+            check_model(model).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn analysis_checks_input_before_upload_and_rejects_empty_answers() {
         let (client, requests) = fixtures(vec![
             (403, json!({})),
@@ -1055,10 +1199,7 @@ mod tests {
     #[tokio::test]
     async fn one_candidate_still_requires_attribution_and_failures_are_reported() {
         let (client, requests) = fixtures(vec![
-            (
-                200,
-                generation(r#"{"Speaker 1":"Speaker 1 (unconfirmed)"}"#),
-            ),
+            (200, generation(r#"{"Speaker 1":null}"#)),
             (403, json!({"error": PLACEHOLDER})),
             (404, json!({"error":"model unavailable"})),
             (403, json!({"error":"permission denied"})),
@@ -1082,27 +1223,110 @@ mod tests {
         assert_eq!(requests.await.unwrap().len(), 4);
     }
 
+    fn attribute(turns: &[(&str, &str)], names: &[&str], reply: Value) -> HashMap<String, String> {
+        let turns: Vec<Turn> = turns
+            .iter()
+            .map(|(speaker, text)| Turn {
+                start: None,
+                end: None,
+                speaker: speaker.to_string(),
+                text: text.to_string(),
+            })
+            .collect();
+        let mut labels: Vec<_> = turns.iter().map(|turn| turn.speaker.clone()).collect();
+        labels.sort();
+        labels.dedup();
+        let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+        let claims = parse_speaker_claims(&reply.to_string(), &labels).unwrap();
+        proven_speakers(&turns, &names, &claims)
+    }
+
     #[test]
-    fn speaker_attribution_only_accepts_the_exact_roster_and_detected_labels() {
-        let labels = ["Speaker 1".to_string()];
-        let names = ["Lee".to_string()];
-        for name in ["Lee", "Likely Lee", "Speaker 1 (unconfirmed)"] {
-            let response = json!({"Speaker 1": name}).to_string();
-            assert!(validated_speaker_map(&response, &labels, &names).is_ok());
+    fn names_need_proof_in_the_transcript() {
+        let turns = [
+            ("A", "Hi, I'm your host, Lee Park. Sam, how are you?"),
+            ("B", "Great, thanks."),
+            ("C", "Kim said it would rain."),
+            ("A", "Kim was right."),
+        ];
+        let names = ["Lee Park", "Sam", "Kim"];
+        let map = attribute(
+            &turns,
+            &names,
+            json!({
+                "A": {"name": "Lee Park", "quote": "I\u{2019}m your host, Lee"},
+                "B": {"name": "Sam", "quote": "Sam, how are you?"},
+                "C": {"name": "Kim", "quote": "Kim said it would rain."},
+            }),
+        );
+        assert_eq!(map["A"], "Lee Park");
+        assert_eq!(map["B"], "Likely Sam");
+        assert_eq!(map["C"], "C (unconfirmed)");
+    }
+
+    #[test]
+    fn invented_quotes_unknown_names_and_shared_names_stay_unconfirmed() {
+        let turns = [
+            ("A", "I'm Lee."),
+            ("B", "I'm Lee too. Alex, go on."),
+            ("C", "Sure."),
+        ];
+        let names = ["Lee", "Alex Kim", "Alex Roe"];
+        let claims = |name: &str, quote: &str| json!({"name": name, "quote": quote});
+        let map = attribute(
+            &turns,
+            &names,
+            json!({
+                "A": claims("Lee", "I'm Lee."),
+                "B": claims("Lee", "I'm Lee too."),
+                "C": claims("Alex Kim", "Alex, go on."),
+            }),
+        );
+        for label in ["A", "B", "C"] {
+            assert_eq!(map[label], format!("{label} (unconfirmed)"));
         }
-        for response in [
+        let map = attribute(
+            &turns,
+            &names,
+            json!({
+                "A": claims("Lee", "Hello, I'm Lee."),
+                "B": claims("Pat", "I'm Lee too."),
+                "C": claims("Lee", ""),
+            }),
+        );
+        for label in ["A", "B", "C"] {
+            assert_eq!(map[label], format!("{label} (unconfirmed)"));
+        }
+    }
+
+    #[test]
+    fn self_introductions_work_in_unspaced_languages() {
+        let map = attribute(
+            &[("A", "大家好，我是李明。")],
+            &["李明"],
+            json!({"A": {"name": "李明", "quote": "我是李明"}}),
+        );
+        assert_eq!(map["A"], "李明");
+    }
+
+    #[test]
+    fn speaker_claims_must_cover_exactly_the_detected_labels() {
+        let labels = ["Speaker 1".to_string()];
+        for reply in [
             "{}",
             "[]",
             "malformed",
-            r#"{"Speaker 1":"Alex"}"#,
-            r#"{"Speaker 1":"Likely Alex"}"#,
-            r#"{"Speaker 1":"Lee\n"}"#,
-            r#"{"Speaker 1":"Speaker 2 (unconfirmed)"}"#,
-            r#"{"Speaker 1":"Lee","Speaker 2":"Lee"}"#,
-            r#"{"Speaker 1":"Lee","extra":false}"#,
-            r#"{"Speaker 2":"Lee"}"#,
+            r#"{"Speaker 2":null}"#,
+            r#"{"Speaker 1":null,"extra":null}"#,
         ] {
-            assert!(validated_speaker_map(response, &labels, &names).is_err());
+            assert!(parse_speaker_claims(reply, &labels).is_err());
+        }
+        for reply in [
+            r#"{"Speaker 1":null}"#,
+            r#"[{"Speaker 1":"Lee"}]"#,
+            r#"{"Speaker 1":{"name":"Lee"}}"#,
+        ] {
+            assert!(parse_speaker_claims(reply, &labels).unwrap()["Speaker 1"].is_none());
         }
     }
 
@@ -1255,15 +1479,6 @@ mod tests {
         assert_eq!(turns[1].speaker, "Speaker 2");
         assert_eq!(turns[1].start.as_deref(), Some("01:00.000"));
         assert_eq!(turns[1].end.as_deref(), Some("01:01.250"));
-    }
-
-    #[test]
-    fn parses_dict_nested_and_list_speaker_maps() {
-        let m1 = parse_speaker_map_json(r#"{"Speaker 1": "Auny", "Speaker 2": "Guest"}"#).unwrap();
-        assert_eq!(m1.get("Speaker 1").unwrap(), "Auny");
-
-        let m2 = parse_speaker_map_json(r#"[{"speakers": {"Speaker 1": "Host"}}]"#).unwrap();
-        assert_eq!(m2.get("Speaker 1").unwrap(), "Host");
     }
 
     #[test]

@@ -36,6 +36,36 @@ impl OutputFormat {
     }
 }
 
+/// Put remote text on one line and drop its control characters.
+pub fn single_line(text: &str) -> String {
+    let mut line = String::new();
+    for c in text.chars() {
+        if matches!(c, '\u{2028}' | '\u{2029}') || (c.is_control() && c.is_whitespace()) {
+            if !line.ends_with(' ') {
+                line.push(' ');
+            }
+        } else if !c.is_control()
+            // Direction overrides can make a name read as something else.
+            && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            line.push(c);
+        }
+    }
+    line.trim().to_owned()
+}
+
+/// Titles, sources and names can hold remote text. Keep each header field on
+/// one line, without markup that a Markdown viewer would load or run.
+pub(crate) fn header_field(text: &str) -> String {
+    single_line(text)
+        .replace('\u{2014}', " - ")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+}
+
 pub fn parse_raw_turns(raw: &str) -> Vec<Turn> {
     let re = Regex::new(r"^\*{0,2}\[([^\]\-]+?)\s*-\s*([^\]]+?)\]\s*([^:]+?):\*{0,2}\s*(.*)$")
         .expect("valid regex");
@@ -135,8 +165,8 @@ pub fn render_transcript(
         OutputFormat::Srt | OutputFormat::Vtt => Ok(crate::subrip::render(turns, format)),
         OutputFormat::Markdown => {
             let mut out = String::new();
-            out.push_str(&format!("# {clean_title}\n\n"));
-            out.push_str(&format!("- **Source:** {source}\n"));
+            out.push_str(&format!("# {}\n\n", header_field(title)));
+            out.push_str(&format!("- **Source:** {}\n", header_field(source)));
             out.push_str(&format!(
                 "- **Model:** `{model}` (speaker-diarized, consecutive turns grouped)\n\n---\n\n"
             ));
@@ -179,6 +209,8 @@ pub fn sanitize_filename_title(title: &str) -> String {
         .chars()
         .map(|c| match c {
             '/' | '\\' => '-',
+            // Windows reads a colon as a drive or stream and refuses the rest.
+            ':' | '*' | '?' | '"' | '<' | '>' | '|' if cfg!(windows) => '-',
             c if c.is_control() => '-',
             _ => c,
         })
@@ -188,7 +220,7 @@ pub fn sanitize_filename_title(title: &str) -> String {
         .char_indices()
         .find(|(i, _)| *i >= 200)
         .map_or(cleaned.len(), |(i, _)| i);
-    let trimmed = cleaned[..limit].trim().trim_matches('.').trim();
+    let trimmed = cleaned[..limit].trim_matches(|c: char| c == '.' || c.is_whitespace());
     if trimmed.is_empty() {
         "Recording".to_string()
     } else {
@@ -277,14 +309,16 @@ pub fn render_named_transcript(
         );
     }
 
-    let clean_title = meta.title.replace("\u{2014}", " - ");
     let mut out = String::new();
-    out.push_str(&format!("# {clean_title} - Named Transcript\n\n"));
-    out.push_str(&format!("- **Source:** {}\n", meta.source));
+    out.push_str(&format!(
+        "# {} - Named Transcript\n\n",
+        header_field(meta.title)
+    ));
+    out.push_str(&format!("- **Source:** {}\n", header_field(meta.source)));
     if !meta.candidate_speakers.is_empty() {
         out.push_str(&format!(
             "- **Speakers / Roster:** {}\n",
-            meta.candidate_speakers.join(", ")
+            header_field(&meta.candidate_speakers.join(", "))
         ));
     }
     let seg_count = meta.parts.len().max(1);
@@ -330,7 +364,7 @@ pub fn render_named_transcript(
             let legend: Vec<String> = part
                 .speaker_map
                 .iter()
-                .map(|(k, v)| format!("{k} -> {v}"))
+                .map(|(k, v)| format!("{} -> {}", header_field(k), header_field(v)))
                 .collect();
             if multi_part {
                 out.push_str(&format!(
@@ -388,6 +422,64 @@ mod tests {
             .unwrap();
             assert_eq!(actual, f["expected"][ext].as_str().unwrap(), "{ext}");
         }
+    }
+
+    #[test]
+    fn remote_titles_stay_on_one_line_without_control_characters_or_markup() {
+        let title = "Clip\u{1b}[31m\r\n\n<img src=x> Q&A\u{7}";
+        assert_eq!(single_line(title), "Clip[31m <img src=x> Q&A");
+        let names = ["A & <b>".to_string()];
+        let meta = NamedTranscriptMeta {
+            title,
+            source: "https://example.org/a&b<i>\n# Extra",
+            model: "m",
+            candidate_speakers: &names,
+            parts: &[],
+            high_confidence: 0,
+            medium_confidence: 0,
+            unconfirmed: 0,
+        };
+        let named = render_named_transcript(&meta, &[], OutputFormat::Markdown, false).unwrap();
+        assert!(named.starts_with("# Clip\\[31m &lt;img src=x> Q&amp;A - Named Transcript\n\n"));
+        assert!(named.contains("- **Source:** https://example.org/a&amp;b&lt;i> # Extra\n"));
+        assert!(named.contains("- **Speakers / Roster:** A &amp; &lt;b>\n"));
+        let plain = render_transcript(title, "s", "m", &[], OutputFormat::Markdown, false).unwrap();
+        assert!(plain.starts_with("# Clip\\[31m &lt;img src=x> Q&amp;A\n\n"));
+        assert!(!format!("{named}{plain}").contains(['\u{1b}', '\u{7}']));
+    }
+
+    #[test]
+    fn header_links_are_plain_text_and_direction_overrides_are_dropped() {
+        assert_eq!(
+            header_field("![x](https:attacker.example/p.gif)"),
+            r"!\[x\](https:attacker.example/p.gif)"
+        );
+        assert_eq!(header_field(r"\[x\](u)"), r"\\\[x\\\](u)");
+        for c in ('\u{202a}'..='\u{202e}').chain('\u{2066}'..='\u{2069}') {
+            assert_eq!(single_line(&format!("a{c}b")), "ab");
+        }
+        // Emoji and several scripts depend on joiners.
+        for text in ["👩\u{200d}💻", "می\u{200c}خواهم"] {
+            assert_eq!(single_line(text), text);
+        }
+    }
+
+    #[test]
+    fn titles_never_choose_a_hidden_filename() {
+        for title in [".x", ". .x", " . . .x", "\u{3000}.x"] {
+            assert_eq!(sanitize_filename_title(title), "x");
+        }
+        assert_eq!(sanitize_filename_title(". ."), "Recording");
+    }
+
+    #[test]
+    fn titles_never_choose_a_windows_drive() {
+        let expected = if cfg!(windows) {
+            "D-notes- why-"
+        } else {
+            "D:notes: why?"
+        };
+        assert_eq!(sanitize_filename_title("D:notes: why?"), expected);
     }
 
     #[test]

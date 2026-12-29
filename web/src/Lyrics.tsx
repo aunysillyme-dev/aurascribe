@@ -20,7 +20,7 @@ function Lines({ lines, audio }: { lines: TimedLine[]; audio: RefObject<HTMLAudi
   }, [audio, lines])
   return <div className="lyrics">
     {lines.map((line, index) => <div key={index}>
-      {line.section !== lines[index - 1]?.section && <h4>{line.section}</h4>}
+      {line.section && line.section !== lines[index - 1]?.section && <h4>{line.section}</h4>}
       <button type="button" aria-current={index === active ? 'true' : undefined}
         onClick={() => { audio.current!.currentTime = line.start_ms / 1000 }}>
         {line.text}
@@ -37,18 +37,18 @@ export function LyricsResult({ song, audio, mp3, busy }: {
 }) {
   const lines = useMemo(() => timedLines(song), [song])
   const filename = (ext: string) => defaultLyricsFilename(song.title, ext)
+  const about = [song.bpm && `${song.bpm} BPM`, song.key, song.mood].filter(Boolean).join(', ')
   return <section aria-labelledby="song-title" className="results">
-    <h3 id="song-title">{song.title} Lyrics</h3>
-    <p>{[song.bpm && `${song.bpm} BPM`, song.key, song.mood].filter(Boolean).join(' · ')}</p>
-    <Exports files={[
-      [filename('md'), () => renderLyricsMarkdown(song)],
-      [filename('lrc'), () => renderLrc(song)],
-      [filename('srt'), () => renderSrt(song)],
-    ]} busy={busy} mp3={mp3} timed={!!lines.length} />
-    {lines.length ? <>
-      <p>Choose a line to seek to it in the player.</p>
-      <Lines lines={lines} audio={audio} />
-    </> : <>
+    <h3 id="song-title" className="sr-only">{song.title} Lyrics</h3>
+    <div className="tools">
+      <Exports files={[
+        [filename('md'), () => renderLyricsMarkdown(song)],
+        [filename('lrc'), () => renderLrc(song)],
+        [filename('srt'), () => renderSrt(song)],
+      ]} busy={busy} mp3={mp3} timed={!!lines.length} />
+    </div>
+    {about && <p className="note">{about}</p>}
+    {lines.length ? <Lines lines={lines} audio={audio} /> : <>
       <p>Gemini returned incomplete timing. Line seeking, LRC and SRT are unavailable.</p>
       {song.sections.map((section, index) => <div key={index}>
         <h4>{section.label}</h4>

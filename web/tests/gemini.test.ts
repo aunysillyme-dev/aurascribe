@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import {
-  analyzeAudio, attributeSpeakers, embedTexts, transcribeAudioChunk, transcribeLyrics,
+  analyzeAudio, attributeSpeakers, embedTexts, transcribeAudioChunk, transcribeLyrics, transcribeVideo,
 } from '../src/lib/gemini'
 import { renderLrc } from '../src/lib/format'
 
@@ -68,13 +68,13 @@ it('suggests the CLI for audio duration errors without reflecting the response',
 })
 
 it('sends only a header key, disables storage, and preserves offsets on fallback', async () => {
-  const calls = simulate(response({}, 404), annotated(), generated('{"Speaker 1":"Ivy","Speaker 2":"Likely Ash"}'))
+  const calls = simulate(response({}, 404), annotated(), generated('{"Speaker 1":{"name":"Ivy","quote":"I am Ivy"},"Speaker 2":null}'))
   const result = await transcribeAudioChunk(key, { ...chunk, offsetSeconds: 840 }, {
     vocabulary: ['ivy', ...Array.from({ length: 1000 }, (_, i) => String(i))],
     speakers: [' Ivy ', 'Ash'], languageCodes: ['en-US'],
   })
   expect(calls.map(([url]) => url)).toEqual([
-    `${origin}/interactions`, `${origin}/interactions`, `${origin}/models/gemini-3.5-flash-lite:generateContent`,
+    `${origin}/interactions`, `${origin}/interactions`, `${origin}/models/gemini-4-hydrogen:generateContent`,
   ])
   for (const [, init] of calls) {
     expect(init).toMatchObject({
@@ -94,7 +94,7 @@ it('sends only a header key, disables storage, and preserves offsets on fallback
   expect(config.custom_vocabulary.slice(0, 3)).toEqual(['Ivy', 'Ash', '0'])
   expect(config.language_codes).toEqual(['en-US'])
   expect(bodies[1].model).toBe('gemini-3.5-transcribe')
-  expect(result.names).toEqual({ 'Speaker 1': 'Ivy', 'Speaker 2': 'Likely Ash' })
+  expect(result.names).toEqual({ 'Speaker 1': 'Speaker 1 (unconfirmed)', 'Speaker 2': 'Speaker 2 (unconfirmed)' })
   expect(result.words[0]).toEqual({ text: 'One', start_ms: 841125, end_ms: 841501 })
   expect(result.turns).toEqual([
     { speaker: 'Speaker 1', text: 'One two', start: '14:01.125', end: '14:02' },
@@ -130,8 +130,8 @@ it('isolates invalid annotations to one item and distinguishes silence from malf
   await expect(transcribeAudioChunk(key, chunk)).rejects.toThrow('invalid data')
 })
 
-it('rejects invented names and preserves the original transcript on failed attribution', async () => {
-  simulate(generated('{"Speaker 1":"Outsider"}'), annotated(), generated('{"Speaker 1":"Ivy"}'))
+it('rejects incomplete attribution and preserves the original transcript on failed attribution', async () => {
+  simulate(generated('{"Speaker 9":null}'), annotated(), generated('{"Speaker 1":null}'))
   await expect(attributeSpeakers(key, [{ speaker: 'Speaker 1', text: 'Hi' }], ['Ivy'])).rejects.toThrow('invalid')
   const part = await transcribeAudioChunk(key, chunk, { speakers: ['Ivy'] })
   expect(part.turns).toHaveLength(2)
@@ -183,4 +183,41 @@ it('batches 768-dimensional embeddings and rejects incorrect sizes', async () =>
     model: 'models/gemini-embedding-001', outputDimensionality: 768, content: { parts: [{ text: 'example' }] },
   }])
   await expect(embedTexts(key, ['example'])).rejects.toThrow('invalid')
+})
+
+const video = { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', offsetSeconds: 0 as const }
+
+it('sends a video link instead of audio and keeps the key in the header', async () => {
+  const calls = simulate(generated(JSON.stringify({ turns: [
+    { speaker: 'Speaker 1', start: '00:05', end: '00:12', text: 'I’m Ana. We left at dawn. Bo, who steered?' },
+    { speaker: 'Speaker 2', start: '00:12', end: '00:12', text: 'You did.' },
+    { speaker: 'Speaker 1', start: '1:02:03', end: '1:02:09', text: 'I did.' },
+    { speaker: 'Speaker 1', start: '1:02:10', end: '1:02:11', text: ' ' },
+  ] })), generated(JSON.stringify({
+    'Speaker 1': { name: 'Ana', quote: 'I\'m Ana' }, 'Speaker 2': { name: 'Bo', quote: 'Bo, who steered?' },
+  })))
+  const result = await transcribeVideo(key, video, { speakers: ['Ana', 'Bo'], vocabulary: ['keel'], languageCodes: ['en'] })
+  expect(result).toMatchObject({ words: [], offsetSeconds: 0, names: { 'Speaker 1': 'Ana', 'Speaker 2': 'Likely Bo' } })
+  expect(result.turns.map(t => [t.start, t.end])).toEqual([['00:05', '00:12'], ['00:12', '00:13'], ['1:02:03', '1:02:09']])
+  const [url, init] = calls[0]
+  expect(String(url)).toMatch(/generateContent$/)
+  expect(String(url)).not.toContain(key)
+  const body = JSON.parse(String(init?.body))
+  expect(body.contents[0].parts[1]).toEqual({ file_data: { file_uri: video.url } })
+  expect(body.contents[0].parts[0].text).toContain('keel')
+})
+
+it('asks questions about a video link', async () => {
+  const calls = simulate(generated('Ana steered at 00:05.'))
+  await expect(analyzeAudio(key, video, 'Who steered?')).resolves.toBe('Ana steered at 00:05.')
+  expect(JSON.parse(String(calls[0][1]?.body)).contents[0].parts[1]).toEqual({ file_data: { file_uri: video.url } })
+})
+
+it('explains private, overlong and malformed videos', async () => {
+  simulate(response({}, 400))
+  await expect(transcribeVideo(key, video)).rejects.toThrow(/public/)
+  simulate(response({ candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: '{"turns":[' }] } }] }))
+  await expect(transcribeVideo(key, video)).rejects.toThrow(/too long/)
+  simulate(generated('{"turns":[{"speaker":"Speaker 1","start":"soon","end":"later","text":"Hi"}]}'))
+  await expect(transcribeVideo(key, video)).rejects.toThrow(/invalid data/)
 })

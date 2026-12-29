@@ -1,6 +1,6 @@
-use crate::format::{default_audio_filename, sanitize_filename_title};
-use crate::gemini::GeminiClient;
-use crate::media::{prepare_chunks, resolve_input, PreparedMp3, CHUNK_SECS};
+use crate::format::{default_audio_filename, header_field, sanitize_filename_title};
+use crate::gemini::{check_model, GeminiClient};
+use crate::media::{prepare_chunks, private_temp_dir, resolve_input, PreparedMp3, CHUNK_SECS};
 use crate::subrip::stamp;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
@@ -126,10 +126,10 @@ impl Lyrics {
         if format == LyricsFormat::Md {
             let mut out = format!(
                 "# {} - Lyrics\n\n- **BPM:** {}\n- **Key:** {}\n- **Mood:** {}\n\n---\n",
-                clean(title),
-                self.bpm,
-                self.key,
-                self.mood
+                header_field(&clean(title)),
+                header_field(&self.bpm),
+                header_field(&self.key),
+                header_field(&self.mood)
             );
             for section in &self.sections {
                 writeln!(out, "\n[{}]", section.label)?;
@@ -283,22 +283,22 @@ pub async fn transcribe_lyrics(
     format: LyricsFormat,
     model: &str,
     save_audio: Option<&Path>,
+    overwrite_audio: bool,
     progress: impl Fn(usize, usize) + Send + Sync,
 ) -> Result<LyricsResult> {
-    ensure!(!model.trim().is_empty(), "Expected a lyrics model");
-    let tmp = tempfile::TempDir::new()?;
+    check_model(model)?;
+    let tmp = private_temp_dir()?;
     let source = resolve_input(input, tmp.path()).await?;
     let title = source.title;
-    let requested = save_audio.map(Path::to_owned);
-    let audio_name = default_audio_filename(&title);
-    let (_tmp, chunks, audio) = tokio::task::spawn_blocking(move || {
-        let audio = requested
-            .map(|path| PreparedMp3::new(&source.local_audio_path, &path, &audio_name, false))
-            .transpose()?;
-        let chunks = prepare_chunks(&source.local_audio_path, tmp.path())?;
-        Ok::<_, anyhow::Error>((tmp, chunks, audio))
-    })
-    .await??;
+    let source_path = source.local_audio_path;
+    let audio = match save_audio {
+        Some(path) => {
+            let name = default_audio_filename(&title);
+            Some(PreparedMp3::new(&source_path, path, &name, false, overwrite_audio).await?)
+        }
+        None => None,
+    };
+    let chunks = prepare_chunks(&source_path, tmp.path()).await?;
     let mut song: Option<Lyrics> = None;
     let mut times = Vec::new();
     let mut models = Vec::new();

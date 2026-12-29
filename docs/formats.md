@@ -37,7 +37,7 @@ aurascribe transcribe lecture.wav --format srt --out lecture.srt
 
 Use `--timestamps` to show times in Markdown or plain text. Use the default verbatim mode for captions. Smart mode omits the word timings that captions require. They keep the model's timed spans before paragraph grouping. When a span is too long or timing is missing, the renderer estimates cue boundaries. Review these against the recording before publishing.
 
-Diarization labels restart in each part. For instance, `Speaker 1 (Part 2)` could be a different person from `Speaker 1 (Part 1)`. Only names matched confidently to the supplied roster carry across parts. Likely and unconfirmed assignments keep their part numbers. Review names against the recording.
+Diarization labels restart in each part. For instance, `Speaker 1 (Part 2)` could be a different person from `Speaker 1 (Part 1)`. A name from `--speakers` is used only with proof in the transcript. A voice that says its own name gets the name in every part where it does so. A voice that answers when someone says a name is marked `Likely`. Other voices stay `unconfirmed`. Likely and unconfirmed assignments keep their part numbers. Review names against the recording.
 
 ## Check the result
 

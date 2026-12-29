@@ -2,18 +2,24 @@ use crate::{
     concise_hits, gemini, language_code, normalize_list, read_audio, search, write_transcript,
     Output,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use aurascribe_core::format::OutputFormat;
+use aurascribe_core::gemini::check_model;
 use aurascribe_core::index::TranscriptIndex;
 use aurascribe_core::lyrics::{transcribe_lyrics, LyricsFormat, LyricsResult, DEFAULT_MODEL};
-use aurascribe_core::media::detect_mime;
 use aurascribe_core::pipeline::{run_transcription_pipeline_with_progress, PipelineConfig};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
-use tokio::io::{self, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    self, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::task::{AbortHandle, JoinSet};
+
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CALLS: usize = 8;
 
 // Clients and the server consume the exact same tool names and input schemas.
 static MANIFEST: LazyLock<Value> = LazyLock::new(|| {
@@ -29,12 +35,60 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
+enum Line {
+    Message(Vec<u8>),
+    TooLong,
+    End,
+}
+
+/// Reads one JSON-RPC message per line and discards the rest of a long one.
+struct Lines<R> {
+    reader: R,
+    line: Vec<u8>,
+    too_long: bool,
+}
+
+impl<R: AsyncBufRead + Unpin> Lines<R> {
+    // Partial lines stay in self, so select! can cancel this at the await.
+    async fn next(&mut self) -> io::Result<Line> {
+        loop {
+            let buffer = self.reader.fill_buf().await?;
+            if buffer.is_empty() && self.line.is_empty() && !self.too_long {
+                return Ok(Line::End);
+            }
+            let newline = buffer.iter().position(|&byte| byte == b'\n');
+            let part = &buffer[..newline.unwrap_or(buffer.len())];
+            self.too_long |= self.line.len() + part.len() > MAX_LINE_BYTES;
+            if self.too_long {
+                self.line = Vec::new();
+            } else {
+                self.line.extend_from_slice(part);
+            }
+            let complete = newline.is_some() || buffer.is_empty();
+            let used = part.len() + usize::from(newline.is_some());
+            self.reader.consume(used);
+            if complete {
+                let line = std::mem::take(&mut self.line);
+                return Ok(if std::mem::take(&mut self.too_long) {
+                    Line::TooLong
+                } else {
+                    Line::Message(line)
+                });
+            }
+        }
+    }
+}
+
 async fn serve(
     input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
     key: String,
 ) -> Result<()> {
-    let mut lines = BufReader::new(input).lines();
+    let mut lines = Lines {
+        reader: BufReader::new(input),
+        line: Vec::new(),
+        too_long: false,
+    };
     let mut calls = JoinSet::<Value>::new();
     let mut active = HashMap::<String, AbortHandle>::new();
     let (updates, mut progress) =
@@ -62,10 +116,19 @@ async fn serve(
                 active.remove(&id);
                 response
             }
-            result = lines.next_line(), if !eof => {
-                let Some(line) = result? else {eof = true; continue;};
-                if line.trim().is_empty() {continue;}
-                match serde_json::from_str::<Value>(&line) {
+            result = lines.next(), if !eof => {
+                let line = match result? {
+                    Line::Message(line) => line,
+                    Line::TooLong => {
+                        let reply = error(&Value::Null, -32600, "Message exceeds the 8 MiB limit");
+                        output.write_all(format!("{reply}\n").as_bytes()).await?;
+                        output.flush().await?;
+                        continue;
+                    }
+                    Line::End => {eof = true; continue;}
+                };
+                if line.trim_ascii().is_empty() {continue;}
+                match serde_json::from_slice::<Value>(&line) {
                     Err(e) => error(&Value::Null, -32700, &format!("Parse error: {e}")),
                     Ok(request) => {
                         let Some(reply) = handle_request(request, &key, &mut active, &mut calls, &updates)
@@ -130,6 +193,13 @@ fn handle_request(
             let args = &params["arguments"];
             if let Err(err) = validate_arguments(name, args) {
                 return Some(error(id, -32602, &err.to_string()));
+            }
+            if calls.len() >= MAX_CALLS {
+                return Some(error(
+                    id,
+                    -32000,
+                    "The server runs up to 8 tool calls at a time. Retry when one finishes.",
+                ));
             }
             let progress_token = params["_meta"]["progressToken"].clone();
             let updates = updates.clone();
@@ -202,6 +272,9 @@ fn validate_arguments(name: &str, args: &Value) -> Result<()> {
                     .is_none_or(|values| values.contains(value)),
             "Invalid {key}"
         );
+        if key == "model" {
+            check_model(value.as_str().unwrap())?;
+        }
         if key == "language_codes" {
             for code in value.as_array().unwrap() {
                 language_code(code.as_str().unwrap()).map_err(anyhow::Error::msg)?;
@@ -227,30 +300,177 @@ fn strings(args: &Value, name: &str) -> Vec<String> {
     )
 }
 
-fn save_audio_path(args: &Value) -> Option<PathBuf> {
-    match args["save_audio"].as_bool() {
-        Some(true) => Some(PathBuf::new()),
-        _ => args["save_audio"].as_str().map(PathBuf::from),
+/// The one folder this server may write in. Relative output paths start here.
+/// A server started in the filesystem root has none until it is configured.
+fn output_root(configured: Option<OsString>, cwd: &Path) -> Result<Option<PathBuf>> {
+    if let Some(folder) = configured.filter(|folder| !folder.is_empty()) {
+        return Path::new(&folder)
+            .canonicalize()
+            .ok()
+            .filter(|folder| folder.is_dir())
+            .context("AURASCRIBE_MCP_ROOT must name an existing folder")
+            .map(Some);
     }
+    let cwd = cwd.canonicalize()?;
+    Ok(cwd.parent().is_some().then_some(cwd))
 }
 
-fn output_for(
-    args: &Value,
-    audio: Option<&Path>,
-    index: Option<&Path>,
-) -> Result<(Output, Option<String>)> {
-    let requested = args["out"].as_str().filter(|s| !s.is_empty());
+/// Resolve symlinks and `..` in the part of a path that exists, then require
+/// the result to stay inside the root.
+fn inside(root: Option<&Path>, name: &str, value: &str) -> Result<PathBuf> {
+    let root = root.with_context(|| {
+        format!(
+            "Set AURASCRIBE_MCP_ROOT to a folder that {name} may write in, then restart the server"
+        )
+    })?;
+    let requested = root.join(value);
+    let existing = requested
+        .ancestors()
+        .find(|path| path.symlink_metadata().is_ok())
+        .with_context(|| format!("Invalid {name} path"))?;
+    let missing = requested.strip_prefix(existing)?;
+    let mut resolved = existing
+        .canonicalize()
+        .with_context(|| format!("Cannot resolve {name} path {}", existing.display()))?;
+    resolved.extend(missing);
+    ensure!(
+        resolved.starts_with(root)
+            && missing
+                .components()
+                .all(|part| matches!(part, Component::Normal(_))),
+        "{name} must stay inside {}. Set AURASCRIBE_MCP_ROOT to allow another folder.",
+        root.display()
+    );
+    // The requested path shows a link's own name, and the resolved path its target.
+    for path in [&requested, &resolved] {
+        if let Ok(below_root) = path.strip_prefix(root) {
+            check_names(name, below_root)?;
+        }
+    }
+    Ok(resolved)
+}
+
+/// Refuse names that shells, editors and AI agents load as settings or instructions.
+fn check_names(name: &str, below_root: &Path) -> Result<()> {
+    for part in below_root.components() {
+        let Component::Normal(part) = part else {
+            continue;
+        };
+        let part = part.to_string_lossy();
+        // Both conversions, since some letters match an ASCII one in only one case.
+        let folded = part.to_lowercase().to_uppercase();
+        ensure!(
+            !part.starts_with('.')
+                && !matches!(
+                    folded.as_str(),
+                    "AGENT.MD"
+                        | "AGENTS.MD"
+                        | "AGENTS.OVERRIDE.MD"
+                        | "CLAUDE.MD"
+                        | "CLAUDE.LOCAL.MD"
+                        | "GEMINI.MD"
+                        | "QWEN.MD"
+                        | "SKILL.MD"
+                )
+                // On Windows a colon opens a second stream of the named file.
+                && !(cfg!(windows) && part.contains(':')),
+            "{name} cannot use {part}. Hidden names and agent instruction files are reserved. Choose another name."
+        );
+    }
+    Ok(())
+}
+
+fn check_file(name: &str, path: &Path, extensions: &[&str], overwrite: bool) -> Result<()> {
+    ensure!(
+        path.extension().is_some_and(|actual| extensions
+            .iter()
+            .any(|expected| actual.eq_ignore_ascii_case(expected))),
+        "{name} must be a file ending in .{} or, for out and save_audio, an existing folder. End a new out folder in /.",
+        extensions.join(" or .")
+    );
+    ensure!(
+        overwrite || !path.exists(),
+        "{} already exists. Choose another name. Replacing it takes overwrite and a server started with AURASCRIBE_MCP_OVERWRITE=1.",
+        path.display()
+    );
+    Ok(())
+}
+
+struct Destinations {
+    output: Output,
+    warning: Option<String>,
+    audio: Option<PathBuf>,
+    index: Option<PathBuf>,
+    overwrite: bool,
+}
+
+// Check every path before creating a folder or sending a request.
+fn destinations(args: &Value, root: Option<&Path>, may_overwrite: bool) -> Result<Destinations> {
+    let overwrite = args["overwrite"].as_bool().unwrap_or(false);
+    ensure!(
+        may_overwrite || !overwrite,
+        "This server keeps existing files. The user can allow overwrite by starting it with AURASCRIBE_MCP_OVERWRITE=1."
+    );
+    let default_folder = root.map(Path::to_owned);
+    let requested_audio = match &args["save_audio"] {
+        Value::Bool(true) => Some(""),
+        value => value.as_str(),
+    };
+    let audio = match requested_audio {
+        Some("") => Some(default_folder.clone().unwrap_or_default()),
+        Some(value) => {
+            let path = inside(root, "save_audio", value)?;
+            if !path.is_dir() {
+                check_file("save_audio", &path, &["mp3"], overwrite)?;
+            }
+            Some(path)
+        }
+        None => None,
+    };
+    let index = match args["index_db"].as_str() {
+        Some(value) => {
+            let path = inside(root, "index_db", value)?;
+            // Indexing adds to an existing index instead of replacing it.
+            check_file("index_db", &path, &["db", "sqlite", "sqlite3"], true)?;
+            Some(path)
+        }
+        None => None,
+    };
+    let requested = args["out"].as_str().filter(|value| !value.is_empty());
+    let out = match requested {
+        Some("-") => Some("-".into()),
+        Some(value) => {
+            let mut path = inside(root, "out", value)?;
+            if path.is_dir() || value.ends_with('/') || (cfg!(windows) && value.ends_with('\\')) {
+                path.push(""); // A trailing separator marks a folder.
+            } else {
+                let format = args["format"].as_str().unwrap_or("md");
+                check_file("out", &path, &[format], overwrite)?;
+            }
+            Some(path)
+        }
+        None => default_folder,
+    };
     let input = args["input"].as_str().unwrap();
-    match Output::for_paths(requested.map(PathBuf::from), input, audio, index) {
-        Ok(dest) => Ok((dest, None)),
-        Err(err) if requested.is_none() => Ok((
+    let (output, warning) = match Output::for_paths(out, input, audio.as_deref(), index.as_deref())
+    {
+        Ok(Output::File(path)) if !overwrite => (Output::NewFile(path), None),
+        Ok(output) => (output, None),
+        Err(err) if requested.is_none() => (
             Output::Inline,
             Some(format!(
                 "Cannot use the default output folder: {err:#}. Returning text inline."
             )),
-        )),
-        Err(err) => Err(err),
-    }
+        ),
+        Err(err) => return Err(err),
+    };
+    Ok(Destinations {
+        output,
+        warning,
+        audio,
+        index,
+        overwrite,
+    })
 }
 
 fn rendered_response(mut summary: Value, rendered: String, detailed: bool, failed: bool) -> Value {
@@ -273,7 +493,7 @@ fn lyrics_response(
     let mut warnings: Vec<_> = warning.into_iter().collect();
     let mut out = destination.path(&res.default_filename);
     if let Some(path) = &out {
-        if let Err(err) = crate::write_lyrics(path, &res, destination.automatic()) {
+        if let Err(err) = crate::write_lyrics(path, &res, destination.keeps_existing()) {
             warnings.push(format!(
                 "Cannot write {}: {err:#}. Returning lyrics inline.",
                 path.display()
@@ -297,10 +517,20 @@ async fn dispatch_tool(
     report: impl Fn(usize, usize) + Send + Sync,
 ) -> Result<Value> {
     // Argument presence and types have already been checked against tools/list.
+    let destinations = || {
+        let root = output_root(
+            std::env::var_os("AURASCRIBE_MCP_ROOT"),
+            &std::env::current_dir()?,
+        )?;
+        // The caller can be acting on injected text, so the user decides at startup.
+        let may_overwrite = std::env::var_os("AURASCRIBE_MCP_OVERWRITE").is_some_and(|v| v == "1");
+        destinations(args, root.as_deref(), may_overwrite)
+    };
     let detailed = args["response_format"] == "detailed";
     let result = match name {
         "transcribe_media" => {
             let client = gemini(key)?;
+            let dest = destinations()?;
             let cfg = PipelineConfig {
                 input: args["input"].as_str().unwrap().to_string(),
                 title_override: None,
@@ -311,18 +541,20 @@ async fn dispatch_tool(
                 format: OutputFormat::parse(args["format"].as_str().unwrap_or("md"))?,
                 include_timestamps: args["timestamps"].as_bool().unwrap_or(false),
                 concurrency: args["concurrency"].as_u64().unwrap_or(3) as usize,
-                index_db: args["index_db"].as_str().map(PathBuf::from),
+                index_db: dest.index,
                 embed_dim: args["embed_dim"].as_u64().unwrap_or(768) as usize,
                 model: "gemini-transcribe-1".to_string(),
-                save_audio: save_audio_path(args),
+                save_audio: dest.audio,
+                overwrite_audio: dest.overwrite,
             };
-            let (destination, warning) =
-                output_for(args, cfg.save_audio.as_deref(), cfg.index_db.as_deref())?;
+            let destination = dest.output;
             let mut res = run_transcription_pipeline_with_progress(&client, &cfg, report).await?;
-            res.warnings.extend(warning);
+            res.warnings.extend(dest.warning);
             let mut out = destination.path(&res.default_filename);
             if let Some(path) = &out {
-                if let Err(err) = write_transcript(path, &res.rendered, destination.automatic()) {
+                if let Err(err) =
+                    write_transcript(path, &res.rendered, destination.keeps_existing())
+                {
                     res.warnings.push(format!(
                         "Cannot write {}: {err:#}. Returning transcript inline.",
                         path.display()
@@ -350,23 +582,22 @@ async fn dispatch_tool(
         "transcribe_lyrics" => {
             let client = gemini(key)?;
             let input = args["input"].as_str().unwrap();
-            let audio = save_audio_path(args);
-            let (destination, warning) = output_for(args, audio.as_deref(), None)?;
+            let dest = destinations()?;
             let format = LyricsFormat::parse(args["format"].as_str().unwrap_or("md"))?;
             let model = args["model"].as_str().unwrap_or(DEFAULT_MODEL);
+            let audio = dest.audio.as_deref();
             let res =
-                transcribe_lyrics(&client, input, format, model, audio.as_deref(), report).await?;
-            return Ok(lyrics_response(res, destination, warning, detailed));
+                transcribe_lyrics(&client, input, format, model, audio, dest.overwrite, report)
+                    .await?;
+            return Ok(lyrics_response(res, dest.output, dest.warning, detailed));
         }
         "analyze_audio" => {
             let client = gemini(key)?;
             let input = Path::new(args["input"].as_str().unwrap());
             let question = args["question"].as_str().unwrap();
             let model = args["model"].as_str().unwrap_or("gemini-4-hydrogen");
-            let bytes = read_audio(input).await?;
-            client
-                .analyze_audio(&bytes, detect_mime(input), question, model)
-                .await?
+            let (bytes, mime) = read_audio(input).await?;
+            client.analyze_audio(&bytes, mime, question, model).await?
         }
         "search_transcript_index" => {
             let db = Path::new(args["index_db"].as_str().unwrap());
@@ -458,6 +689,290 @@ mod tests {
         assert!(calls.join_next().await.unwrap().unwrap_err().is_cancelled());
     }
 
+    async fn replies(input: Vec<u8>) -> Vec<Value> {
+        let mut output = Vec::new();
+        serve(input.as_slice(), &mut output, "placeholder".into())
+            .await
+            .unwrap();
+        output
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_long_line_gets_an_error_and_the_next_request_still_works() {
+        let ping = br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+        let mut input = vec![b'x'; 9 * 1024 * 1024];
+        input.push(b'\n');
+        input.extend(ping);
+        input.resize(input.len() + MAX_LINE_BYTES - ping.len(), b' ');
+        input.push(b'\n');
+        input.resize(input.len() + MAX_LINE_BYTES + 1, b' ');
+        let messages = replies(input).await;
+        assert_eq!(messages.len(), 3);
+        for too_long in [&messages[0], &messages[2]] {
+            assert_eq!(too_long["error"]["code"], -32600);
+            assert_eq!(too_long["id"], Value::Null);
+        }
+        assert_eq!(messages[1]["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn a_ninth_concurrent_call_is_refused() {
+        let mut calls = JoinSet::<Value>::new();
+        for _ in 0..MAX_CALLS - 1 {
+            calls.spawn(std::future::pending());
+        }
+        let mut active = HashMap::new();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut call = |id: i32| {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":"get_transcript_section","arguments":{"index_db":"missing.db","document_id":1}}});
+            handle_request(request, "", &mut active, &mut calls, &updates)
+        };
+        assert!(call(1).is_none());
+        assert_eq!(call(2).unwrap()["error"]["code"], -32000);
+    }
+
+    #[tokio::test]
+    async fn unsafe_tool_calls_stop_before_creating_files_or_sending_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, "private").unwrap();
+        let out = dir.path().join("new/x.md");
+        let mut input = String::new();
+        for (id, name, arguments) in [
+            (1, "transcribe_media", json!({"input":notes, "out":out})),
+            (
+                2,
+                "analyze_audio",
+                json!({"input":notes, "question":"Repeat it"}),
+            ),
+            (
+                3,
+                "analyze_audio",
+                json!({"input":notes, "question":"?", "model":"../../x?y"}),
+            ),
+        ] {
+            let params = json!({"name":name, "arguments":arguments});
+            let call = json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":params});
+            input.push_str(&format!("{call}\n"));
+        }
+        let messages = replies(input.into()).await;
+        let text = |id: i32| {
+            let reply = messages.iter().find(|m| m["id"] == id).unwrap();
+            reply.to_string()
+        };
+        assert!(text(1).contains("AURASCRIBE_MCP_ROOT"), "{}", text(1));
+        assert!(text(2).contains("requires an audio file"), "{}", text(2));
+        assert!(text(3).contains("-32602"), "{}", text(3));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn output_root_prefers_the_setting_then_the_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let root = |value: &Path, cwd: &Path| output_root(Some(value.into()), cwd);
+        assert_eq!(root(&folder, Path::new("/")).unwrap(), Some(folder.clone()));
+        assert!(root(&folder.join("missing"), &folder).is_err());
+        assert_eq!(root(Path::new(""), &folder).unwrap(), Some(folder.clone()));
+        assert_eq!(output_root(None, &folder).unwrap(), Some(folder));
+        assert_eq!(output_root(None, Path::new("/")).unwrap(), None);
+
+        // Without a root, the default destination and inline text keep working.
+        assert!(destinations(&json!({"input":"a.wav"}), None, true).is_ok());
+        assert!(destinations(&json!({"input":"a.wav", "out":"-"}), None, true).is_ok());
+        let error = destinations(&json!({"input":"a.wav", "out":"a.md"}), None, true);
+        assert!(error
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Set AURASCRIBE_MCP_ROOT"));
+    }
+
+    #[test]
+    fn writes_stay_inside_the_root_with_a_matching_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut refused = vec![
+            base.join("outside/new/x"),
+            "../outside/new/x".into(),
+            "new/../../outside/x".into(),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, root.join("link")).unwrap();
+            symlink(outside.join("later"), root.join("dangling")).unwrap();
+            for ext in ["md", "mp3", "db"] {
+                symlink(outside.join("later"), root.join(format!("file.{ext}"))).unwrap();
+            }
+            refused.extend(["link/new/x".into(), "dangling/x".into(), "file".into()]);
+        }
+        let before = std::fs::read_dir(&root).unwrap().count();
+        for path in &refused {
+            for (name, ext) in [("out", "md"), ("save_audio", "mp3"), ("index_db", "db")] {
+                let mut args = json!({"input":"a.wav", "overwrite":true});
+                args[name] = json!(path.with_extension(ext));
+                assert!(destinations(&args, Some(&root), true).is_err(), "{args}");
+            }
+        }
+        for (name, value) in [
+            ("out", "x.sh"),
+            ("out", "x.txt"),
+            ("out", "x"),
+            ("out", ".md"),
+            ("save_audio", "x.wav"),
+            ("save_audio", "new/"),
+            ("index_db", "x.md"),
+        ] {
+            let mut args = json!({"input":"a.wav", "out":"new/"});
+            args[name] = json!(value);
+            assert!(destinations(&args, Some(&root), true).is_err(), "{args}");
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), before);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        let args = json!({"input":"a.wav", "format":"vtt", "out":"a/b.VTT",
+            "save_audio":"mix.mp3", "index_db":root.join("deep/i.sqlite")});
+        let dest = destinations(&args, Some(&root), true).unwrap();
+        assert_eq!(dest.output.path("").unwrap(), root.join("a/b.VTT"));
+        assert_eq!(dest.audio.unwrap(), root.join("mix.mp3"));
+        assert_eq!(dest.index.unwrap(), root.join("deep/i.sqlite"));
+        let args = json!({"input":"a.wav", "out":"captions/", "save_audio":true});
+        let dest = destinations(&args, Some(&root), true).unwrap();
+        assert_eq!(
+            dest.output.path("T.md").unwrap(),
+            root.join("captions/T.md")
+        );
+        assert_eq!(dest.audio.unwrap(), root);
+    }
+
+    #[test]
+    fn hidden_and_instruction_files_are_refused_before_creating_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join(".hidden/root");
+        std::fs::create_dir_all(root.join("plain")).unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut refused = vec![".x", "new/.git/x", ".claude/commands/x"];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("plain"), root.join(".link")).unwrap();
+            std::fs::create_dir(root.join(".real")).unwrap();
+            symlink(root.join(".real"), root.join("alias")).unwrap();
+            refused.extend([".link/x", "alias/x"]);
+        }
+        let before = std::fs::read_dir(&root).unwrap().count();
+        for path in refused {
+            for (name, ext) in [("out", "md"), ("save_audio", "mp3"), ("index_db", "db")] {
+                for path in [PathBuf::from(path), root.join(path)] {
+                    let mut args = json!({"input":"a.wav"});
+                    args[name] = json!(format!("{}.{ext}", path.display()));
+                    let error = destinations(&args, Some(&root), true).err().unwrap();
+                    assert!(error.to_string().contains("reserved"), "{args}: {error}");
+                }
+            }
+        }
+        for out in [
+            "AGENTS.md",
+            "agents.override.md",
+            "Agent.md",
+            "qwen.md",
+            "new/claude.MD",
+            "Claude.Local.md",
+            "gemini.md",
+            "skills/x/SKILL.md",
+            "S\u{212a}ILL.md",
+            "agent\u{17f}.md",
+            ".vscode/",
+        ] {
+            let args = json!({"input":"a.wav", "out":out});
+            assert!(destinations(&args, Some(&root), true).is_err(), "{out}");
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), before);
+        // The root itself can be inside a hidden folder.
+        let args = json!({"input":"a.wav", "out":"notes/my agents.md"});
+        assert!(destinations(&args, Some(&root), true).is_ok());
+
+        // A title chooses automatic names.
+        use aurascribe_core::format::{default_audio_filename, default_transcript_filename};
+        for title in [
+            "AGENTS.md",
+            ".zshenv",
+            ". .zshenv",
+            "SKILL",
+            "../.git/x",
+            "\n.x",
+        ] {
+            let mut names = vec![default_audio_filename(title)];
+            for format in ["md", "txt", "json", "srt", "vtt"] {
+                let format = OutputFormat::parse(format).unwrap();
+                names.push(default_transcript_filename(title, format));
+            }
+            for format in ["md", "lrc", "srt"] {
+                names.push(LyricsFormat::parse(format).unwrap().filename(title));
+            }
+            for name in names {
+                check_names("out", Path::new(&name)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_cannot_allow_overwrite_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for out in ["x.md", "new/x.md", "-"] {
+            let args = json!({"input":"a.wav", "out":out, "overwrite":true});
+            let error = destinations(&args, Some(&root), false).err().unwrap();
+            assert!(error.to_string().contains("AURASCRIBE_MCP_OVERWRITE=1"));
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let args = json!({"input":"a.wav", "out":"x.md", "overwrite":false});
+        assert!(destinations(&args, Some(&root), false).is_ok());
+    }
+
+    #[test]
+    fn an_existing_file_is_replaced_only_with_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("x.md");
+        let args = |overwrite| json!({"input":"a.wav", "out":"x.md", "overwrite":overwrite});
+
+        // A file that appears during the call survives too.
+        let early = destinations(&args(false), Some(&root), true)
+            .unwrap()
+            .output;
+        std::fs::write(&file, "original").unwrap();
+        let save = |output: Output| {
+            write_transcript(&output.path("").unwrap(), "new", output.keeps_existing())
+        };
+        assert!(save(early).is_err());
+        let error = destinations(&args(false), Some(&root), true).err().unwrap();
+        assert!(error.to_string().contains("AURASCRIBE_MCP_OVERWRITE=1"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+        save(destinations(&args(true), Some(&root), true).unwrap().output).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+
+        std::fs::write(root.join("x.mp3"), "original").unwrap();
+        let audio =
+            |overwrite| json!({"input":"a.wav", "save_audio":"x.mp3", "overwrite":overwrite});
+        assert!(destinations(&audio(false), Some(&root), true).is_err());
+        assert!(
+            destinations(&audio(true), Some(&root), true)
+                .unwrap()
+                .overwrite
+        );
+    }
+
     #[test]
     fn lyrics_return_a_preview_or_full_content_and_preserve_previous_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -514,6 +1029,7 @@ mod tests {
             json!({"input":"a.wav", "speakers":[5]}),
             json!({"input":"a.wav", "format":"png"}),
             json!({"input":"a.wav", "unknown":"arg"}),
+            json!({"input":"a.wav", "overwrite":"yes"}),
         ] {
             assert!(validate_arguments("transcribe_media", &args).is_err());
         }
@@ -525,6 +1041,7 @@ mod tests {
             json!({"input":"song.wav","format":"vtt"}),
             json!({"input":"song.wav","response_format":"verbose"}),
             json!({"input":"song.wav","model":""}),
+            json!({"input":"song.wav","model":"../../x?y"}),
         ] {
             assert!(validate_arguments("transcribe_lyrics", &args).is_err());
         }

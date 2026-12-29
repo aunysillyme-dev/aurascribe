@@ -1,7 +1,7 @@
 import { Icon } from './Icon'
 
 const storageKey = 'aurascribe:starPromptDone'
-const repoUrl = 'https://github.com/aunysillyme-dev/aurascribe'
+export const repoUrl = 'https://github.com/aunysillyme-dev/aurascribe'
 
 export function hasSeenStarPrompt(): boolean {
   try {
@@ -31,7 +31,7 @@ export function StarToast({ open, onClose }: { open: boolean; onClose: () => voi
       <a className="primary" href={repoUrl} target="_blank" rel="noopener noreferrer" onClick={dismiss}>
         <Icon name="star" />Star on GitHub
       </a>
-      <button type="button" onClick={dismiss}>Not now</button>
+      <button type="button" className="plain" onClick={dismiss}>Not now</button>
     </div>
   </aside>
 }

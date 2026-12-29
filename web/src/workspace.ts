@@ -1,8 +1,8 @@
-import type { AudioChunk } from './lib/types'
+import type { AudioChunk, VideoLink } from './lib/types'
 
 export type ProcessAudio = <T>(
   message: string,
-  process: (key: string, chunk: AudioChunk, signal: AbortSignal) => Promise<T>,
+  process: (key: string, chunk: AudioChunk | VideoLink, signal: AbortSignal) => Promise<T>,
   complete: (result: T[]) => void,
 ) => void
 

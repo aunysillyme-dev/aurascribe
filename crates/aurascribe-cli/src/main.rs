@@ -5,13 +5,14 @@ use aurascribe_core::format::OutputFormat;
 use aurascribe_core::gemini::GeminiClient;
 use aurascribe_core::index::{SearchHit, TranscriptIndex};
 use aurascribe_core::lyrics::{transcribe_lyrics, LyricsFormat, DEFAULT_MODEL};
-use aurascribe_core::media::detect_mime;
+use aurascribe_core::media::check_audio;
 use aurascribe_core::pipeline::{run_transcription_pipeline, PipelineConfig};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
 #[derive(Parser)]
@@ -176,8 +177,9 @@ fn gemini(key: String) -> Result<GeminiClient> {
     GeminiClient::new(key)
 }
 
-async fn read_audio(input: &Path) -> Result<Vec<u8>> {
+async fn read_audio(input: &Path) -> Result<(Vec<u8>, &'static str)> {
     const LIMIT: u64 = 12 * 1024 * 1024;
+    let mime = check_audio(input).await?;
     let file = tokio::fs::File::open(input).await?;
     let meta = file.metadata().await?;
     ensure!(
@@ -187,7 +189,19 @@ async fn read_audio(input: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes).await?;
     ensure!(bytes.len() as u64 <= LIMIT, "Analysis audio exceeds 12 MiB");
-    Ok(bytes)
+    Ok((bytes, mime))
+}
+
+/// Remove control characters that could move the cursor, change colors or send
+/// commands to a terminal. Newlines and tabs stay.
+fn terminal_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+fn warn(text: &str) {
+    eprintln!("Warning: {}", terminal_text(text));
 }
 
 async fn search(
@@ -205,7 +219,9 @@ async fn search(
         let client = match gemini(key) {
             Ok(client) => client,
             Err(err) => {
-                eprintln!("Warning: semantic search unavailable. Using keyword search. {err:#}");
+                warn(&format!(
+                    "semantic search unavailable. Using keyword search. {err:#}"
+                ));
                 return idx.hybrid_search(query, None, speaker, top_k);
             }
         };
@@ -213,7 +229,9 @@ async fn search(
             Ok(mut vecs) if vecs.len() == 1 && vecs[0].len() == dim => vecs.pop(),
             Ok(_) => anyhow::bail!("Expected one {dim}-dimensional query embedding"),
             Err(err) => {
-                eprintln!("Warning: query embedding failed. Using keyword search. {err:#}");
+                warn(&format!(
+                    "query embedding failed. Using keyword search. {err:#}"
+                ));
                 None
             }
         }
@@ -235,6 +253,8 @@ enum Output {
     Inline,
     Directory(PathBuf),
     File(PathBuf),
+    /// An explicit name that must stay unused until the file is saved.
+    NewFile(PathBuf),
 }
 
 impl Output {
@@ -313,29 +333,30 @@ impl Output {
                     .find(|candidate| !candidate.exists())
                     .or(Some(file))
             }
-            Self::File(file) => Some(file.clone()),
+            Self::File(file) | Self::NewFile(file) => Some(file.clone()),
         }
     }
 
-    fn automatic(&self) -> bool {
-        matches!(self, Self::Directory(_))
+    /// Whether saving must leave an existing file alone.
+    fn keeps_existing(&self) -> bool {
+        matches!(self, Self::Directory(_) | Self::NewFile(_))
     }
 }
 
-fn write_transcript(path: &Path, text: &str, automatic: bool) -> Result<()> {
+fn write_transcript(path: &Path, text: &str, keep_existing: bool) -> Result<()> {
     use std::io::Write;
     let mut tmp =
         tempfile::NamedTempFile::new_in(path.parent().context("Invalid transcript path")?)?;
     tmp.write_all(text.as_bytes())?;
-    if !automatic {
+    if !keep_existing {
         if let Ok(existing) = std::fs::metadata(path) {
             tmp.as_file().set_permissions(existing.permissions())?;
         }
     }
-    if automatic {
+    if keep_existing {
         tmp.persist_noclobber(path).with_context(|| {
             format!(
-                "Cannot create {}. Use an explicit output file to replace it.",
+                "Cannot create {}. To replace it, name it with --out, or set overwrite to true in an MCP call.",
                 path.display()
             )
         })?;
@@ -346,10 +367,61 @@ fn write_transcript(path: &Path, text: &str, automatic: bool) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    let runtime = tokio::runtime::Runtime::new()?;
+    let finished = runtime.block_on(async {
+        tokio::select! {
+            result = run(cli) => Ok(result),
+            code = stop_signal() => Err(code),
+        }
+    });
+    finished.unwrap_or_else(|code| {
+        // Stopped MCP calls end on other threads. Let each one stop its media
+        // program and remove its working folder.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.metrics().num_alive_tasks() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::process::exit(code)
+    })
+}
 
+/// Wait for Ctrl-C, SIGTERM or SIGHUP and return the conventional exit code.
+async fn stop_signal() -> i32 {
+    #[cfg(unix)]
+    return tokio::select! {
+        _ = received(libc::SIGINT) => 130,
+        _ = received(libc::SIGTERM) => 143,
+        _ = received(libc::SIGHUP) => 129,
+    };
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        130
+    }
+}
+
+/// Wait for a signal, unless the parent asked to ignore it as nohup does.
+#[cfg(unix)]
+async fn received(signal: libc::c_int) {
+    use tokio::signal::unix::{self, SignalKind};
+    // SAFETY: with no new action, sigaction only reports the current one.
+    let ignored = unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    };
+    if !ignored {
+        if let Ok(mut signals) = unix::signal(SignalKind::from_raw(signal)) {
+            signals.recv().await;
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Transcribe {
             input,
@@ -392,16 +464,22 @@ async fn main() -> Result<()> {
                 embed_dim: embed_dim.into(),
                 model,
                 save_audio,
+                overwrite_audio: true,
             };
             let destination = Output::prepare(out, &cfg)?;
             let res = run_transcription_pipeline(&client, &cfg).await?;
+            let print = || match cfg.format {
+                OutputFormat::Json => print!("{}", res.rendered),
+                _ => print!("{}", terminal_text(&res.rendered)),
+            };
             for warning in &res.warnings {
-                eprintln!("Warning: {warning}");
+                warn(warning);
             }
             if let Some(out_path) = destination.path(&res.default_filename) {
-                if let Err(e) = write_transcript(&out_path, &res.rendered, destination.automatic())
+                if let Err(e) =
+                    write_transcript(&out_path, &res.rendered, destination.keeps_existing())
                 {
-                    print!("{}", res.rendered);
+                    print();
                     return Err(
                         e.context("Transcript sent to stdout because the file could not be saved")
                     );
@@ -414,7 +492,7 @@ async fn main() -> Result<()> {
                     res.chunks_processed
                 );
             } else {
-                print!("{}", res.rendered);
+                print();
             }
             ensure!(
                 res.failed_parts.is_empty(),
@@ -443,12 +521,13 @@ async fn main() -> Result<()> {
                 LyricsFormat::parse(&format)?,
                 &model,
                 save_audio.as_deref(),
+                true,
                 |_, _| {},
             )
             .await?;
             if let Some(path) = destination.path(&res.default_filename) {
-                if let Err(err) = write_lyrics(&path, &res, destination.automatic()) {
-                    print!("{}", res.rendered);
+                if let Err(err) = write_lyrics(&path, &res, destination.keeps_existing()) {
+                    print!("{}", terminal_text(&res.rendered));
                     return Err(
                         err.context("Lyrics sent to stdout because the file could not be saved")
                     );
@@ -460,7 +539,7 @@ async fn main() -> Result<()> {
                     res.models.join(", ")
                 );
             } else {
-                print!("{}", res.rendered);
+                print!("{}", terminal_text(&res.rendered));
             }
             if let Some(path) = res.audio_path {
                 eprintln!("Saved MP3 audio to {}", path.display());
@@ -476,12 +555,11 @@ async fn main() -> Result<()> {
         } => {
             let key = cli.api_key.unwrap_or_default();
             let client = gemini(key)?;
-            let bytes = read_audio(&input).await?;
-            let mime = detect_mime(&input);
+            let (bytes, mime) = read_audio(&input).await?;
             let ans = client
                 .analyze_audio(&bytes, mime, &question, &model)
                 .await?;
-            println!("{ans}");
+            println!("{}", terminal_text(&ans));
             maybe_print_star_tip();
         }
         Commands::Search {
@@ -515,7 +593,11 @@ async fn main() -> Result<()> {
                         .collect::<String>();
                     println!(
                         "[doc:{} chunk:{} score:{:.3}] {}: {}",
-                        h.document_id, h.chunk_index, h.score, h.speaker, snippet
+                        h.document_id,
+                        h.chunk_index,
+                        h.score,
+                        terminal_text(&h.speaker),
+                        terminal_text(&snippet)
                     );
                 }
                 maybe_print_star_tip();
@@ -602,7 +684,7 @@ fn maybe_print_star_tip() {
 fn write_lyrics(
     path: &Path,
     res: &aurascribe_core::lyrics::LyricsResult,
-    automatic: bool,
+    keep_existing: bool,
 ) -> Result<()> {
     if let Some(audio) = &res.audio_path {
         ensure!(
@@ -610,7 +692,7 @@ fn write_lyrics(
             "Choose separate lyrics and MP3 paths"
         );
     }
-    write_transcript(path, &res.rendered, automatic)
+    write_transcript(path, &res.rendered, keep_existing)
 }
 
 #[cfg(test)]
@@ -809,6 +891,44 @@ mod tests {
     }
 
     #[test]
+    fn terminal_text_keeps_only_newlines_and_tabs() {
+        assert_eq!(
+            terminal_text("a\u{1b}[2J\tb\r\n\u{9b}31m\u{7}文"),
+            "a[2J\tb\n31m文"
+        );
+    }
+
+    #[tokio::test]
+    async fn analysis_reads_only_recordings_with_an_audio_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, reason) in [
+            ("notes.txt", "audio file ending in"),
+            ("notes", "audio file ending in"),
+            ("notes.mp3", "no audio in"),
+            ("notes.aac", "no audio in"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "Private notes, line by line.\n".repeat(2000)).unwrap();
+            let error = read_audio(&path).await.unwrap_err().to_string();
+            assert!(error.contains(reason), "{name}: {error}");
+        }
+        if std::process::Command::new("ffprobe")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        // One second of silence: 8 kHz, mono, 8-bit PCM.
+        let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(b"\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0");
+        wav.resize(44 + 8000, 0x80);
+        let path = dir.path().join("silence.wav");
+        std::fs::write(&path, &wav).unwrap();
+        assert_eq!(read_audio(&path).await.unwrap(), (wav, "audio/wav"));
+    }
+
+    #[test]
     fn output_paths_preflight_and_automatic_names_do_not_clobber_files() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = PipelineConfig {
@@ -825,6 +945,7 @@ mod tests {
             embed_dim: 768,
             model: "m".into(),
             save_audio: None,
+            overwrite_audio: true,
         };
         let default = Output::prepare(None, &cfg)
             .unwrap()
@@ -834,12 +955,12 @@ mod tests {
         let dir = Output::prepare(Some(tmp.path().join("nested/")), &cfg).unwrap();
         let path = dir.path("Transcript.md").unwrap();
         assert_eq!(path, tmp.path().join("nested/Transcript.md"));
-        write_transcript(&path, "first", dir.automatic()).unwrap();
+        write_transcript(&path, "first", dir.keeps_existing()).unwrap();
         assert_eq!(
             dir.path("Transcript.md").unwrap(),
             tmp.path().join("nested/Transcript (2).md")
         );
-        assert!(write_transcript(&path, "replace", dir.automatic()).is_err());
+        assert!(write_transcript(&path, "replace", dir.keeps_existing()).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
         assert!(Output::prepare(Some(path.join("child.md")), &cfg).is_err());
         assert!(Output::prepare(Some("a.wav".into()), &cfg).is_err());

@@ -2,8 +2,8 @@
 
 > A Rust CLI (macOS, Linux, Windows), MCP server and browser app for Gemini speaker-named transcription, synced song lyrics, audio Q&A and local SQLite hybrid search.
 
-Install (macOS/Linux): `curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash`
-Install (Windows PowerShell): `irm https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.ps1 | iex`
+Install (macOS/Linux): `curl -fsSL https://aurascribe.aunysillyme.dev/install.sh | bash`
+Install (Windows PowerShell): `irm https://aurascribe.aunysillyme.dev/install.ps1 | iex`
 
 ## Docs
 - [AuraScribe web app](https://aurascribe.aunysillyme.dev): Named transcripts, lyrics, search, audio Q&A, and 1-click sample demo (no API key required)

@@ -9,7 +9,7 @@ With Node.js 18 or newer, run `npx aurascribe --help`. The launcher downloads th
 **macOS and Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash
+curl -fsSL https://aurascribe.aunysillyme.dev/install.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
 aurascribe --version
 ```
@@ -17,7 +17,7 @@ aurascribe --version
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.ps1 | iex
+irm https://aurascribe.aunysillyme.dev/install.ps1 | iex
 aurascribe --version
 ```
 
@@ -35,7 +35,7 @@ For an existing Homebrew tap, generate a formula after the release has all four 
 
 ## Media tools
 
-Install FFmpeg with ffprobe to check durations, extract audio and split recordings over 14 minutes or 12 MiB. Use yt-dlp for supported hosted video and replay links. On macOS, run `brew install ffmpeg yt-dlp`. On Ubuntu, run `sudo apt-get update && sudo apt-get install -y ffmpeg yt-dlp`. Keep yt-dlp current for sites whose extractors change. When ffprobe cannot determine the duration, AuraScribe uses FFmpeg to segment the recording. Downloads are limited to 1 GiB per recording. For a podcast, use the direct episode media link.
+Install FFmpeg with ffprobe to check durations, extract audio and split recordings over 14 minutes or 12 MiB. Use yt-dlp for supported hosted video and replay links. X Spaces need yt-dlp 2026.12.12 or newer. On macOS, run `brew install ffmpeg yt-dlp`. On Ubuntu, run `sudo apt-get update && sudo apt-get install -y ffmpeg yt-dlp`. Keep yt-dlp current for sites whose extractors change. When ffprobe cannot determine the duration, AuraScribe uses FFmpeg to segment the recording. Downloads are limited to 1 GiB per recording. For a podcast, use the direct episode media link.
 
 ## Gemini access
 

@@ -1,25 +1,33 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { download } from './Actions'
+import type { Pose } from './braid'
 import { Help } from './Help'
-import { Icon } from './Icon'
+import { Home } from './Home'
+import { Icon, Logo, type IconName } from './Icon'
 import { Player } from './Player'
-import { Spectrum } from './Spectrum'
-import { KeySettings } from './KeySettings'
+import { KeySettings, readKey } from './KeySettings'
+import { LinkBox } from './LinkBox'
+import { readLink } from './links'
+import { fetchSpace } from './spaces'
 import { LyricsResult } from './Lyrics'
-import { Questions } from './Questions'
+import { Questions, type Answer } from './Questions'
+import { Roster } from './Roster'
 import { Search } from './Search'
 import { SpeechResult, SpeechSettings } from './Speech'
-import { StarToast, hasSeenStarPrompt } from './StarToast'
+import { StarToast, hasSeenStarPrompt, repoUrl } from './StarToast'
+import { World } from './World'
 import { processChunks, useJob } from './jobs'
 import { exportAudioMp3, prepareAudio } from './lib/ffmpeg'
 import { buildTranscript, cleanSpeaker, defaultAudioFilename, mergeLyrics, timestampSeconds } from './lib/format'
-import { transcribeAudioChunk, transcribeLyrics } from './lib/gemini'
-import type { Lyrics, TranscribedChunk, TranscribeOptions } from './lib/types'
-import { createSampleSession } from './sample'
+import { transcribeAudioChunk, transcribeLyrics, transcribeVideo } from './lib/gemini'
+import type { Lyrics, TranscribedChunk, TranscribeOptions, VideoLink } from './lib/types'
+import { createSampleSession, loadSampleAudio } from './sample'
+import { speakerNames, speakerSpans, type Range } from './voice'
 import { checkFile, extensions, type ProcessAudio } from './workspace'
 
-const modes = ['Speech', 'Lyrics', 'Search', 'Audio Q&A'] as const
-type Mode = typeof modes[number]
+const modes = ['Speech', 'Lyrics', 'Search', 'Ask'] as const
+export type Mode = typeof modes[number]
+const icons: Record<Mode, IconName> = { Speech: 'speech', Lyrics: 'lyrics', Search: 'search', Ask: 'ask' }
 
 interface Speech {
   chunks: TranscribedChunk[]
@@ -31,8 +39,13 @@ export default function App() {
   const dialog = useRef<HTMLDialogElement>(null)
   const input = useRef<HTMLInputElement>(null)
   const audio = useRef<HTMLAudioElement>(null)
+  const autoplay = useRef(false)
+  const [home, setHome] = useState(true)
+  const [pose, setPose] = useState<Pose>('home')
   const [mode, setMode] = useState<Mode>('Speech')
   const [file, setFile] = useState<File>()
+  const [link, setLink] = useState<VideoLink & { id: string }>()
+  const [fetching, setFetching] = useState(false)
   const [fileError, setFileError] = useState('')
   const [dragging, setDragging] = useState(false)
   const [preview, setPreview] = useState<Blob>()
@@ -43,16 +56,41 @@ export default function App() {
   const [timestamps, setTimestamps] = useState(false)
   const [song, setSong] = useState<Lyrics>()
   const [selected, setSelected] = useState<number | null>(null)
-  const [sampleNote, setSampleNote] = useState('')
+  const [only, setOnly] = useState('')
+  const [matches, setMatches] = useState<number[]>([])
+  const [answerTimes, setAnswerTimes] = useState<number[]>([])
+  const [sampleAnswer, setSampleAnswer] = useState<Answer>()
   const [starOpen, setStarOpen] = useState(false)
   const { run, progress, error, status, cancel, reset } = useJob(dialog)
   const busy = !!progress
-  const title = file?.name.replace(/\.[^.]+$/, '') || 'Recording'
-  const transcript = useMemo(() => speech && file &&
-    buildTranscript(title, file.name, speech.chunks, speech.candidates, speech.renames),
-  [file, title, speech])
+  const isSample = !!sampleAnswer
+  const opened = !!file || !!link
+  const title = link ? `YouTube ${link.id}` : file?.name.replace(/\.[^.]+$/, '') || 'Recording'
+  const origin = link?.url ?? file?.name
+  const transcript = useMemo(() => speech && origin !== undefined
+    ? buildTranscript(title, origin, speech.chunks, speech.candidates, speech.renames) : undefined,
+  [origin, title, speech])
   const turns = useMemo(() => transcript?.parts.flatMap(part => part.turns) ?? [], [transcript])
+  const names = useMemo(() => speakerNames(turns), [turns])
+  const words = useMemo(() => speech?.chunks.toSorted((a, b) => a.offsetSeconds - b.offsetSeconds)
+    .flatMap(chunk => chunk.words), [speech])
   const previewSource = preview ?? file
+
+  // The moments the strands keep bright: a speaker, search matches or an answer.
+  const ranges = useMemo<Range[] | undefined>(() => {
+    if (home) return
+    const spans = speakerSpans(turns)
+    const at = (index: number): Range[] => {
+      const turn = turns[index]
+      const [span] = turn ? speakerSpans([turn]) : []
+      return span ? [[span.start, span.end]] : []
+    }
+    const chosen = mode === 'Speech' ? turns.flatMap((turn, i) => only && turn.speaker === only ? at(i) : [])
+      : mode === 'Search' ? matches.flatMap(at)
+        : mode === 'Ask' ? answerTimes.flatMap(time => spans.filter(s => time >= s.start - 1 && time < s.end)
+          .map((s): Range => [s.start, s.end])) : []
+    return chosen.length ? chosen : undefined
+  }, [home, mode, turns, only, matches, answerTimes])
 
   useEffect(() => {
     if (!previewSource) return
@@ -60,6 +98,7 @@ export default function App() {
     const player = audio.current!
     player.src = url
     setPlayerError(false)
+    if (autoplay.current) player.play().then(() => { autoplay.current = false }, () => {})
     return () => {
       player.pause()
       player.removeAttribute('src')
@@ -72,19 +111,53 @@ export default function App() {
     if (!hasSeenStarPrompt()) setStarOpen(true)
   }
 
-  function loadSample() {
+  const seek = useCallback((seconds: number) => {
+    if (link) window.open(`${link.url}&t=${Math.floor(seconds)}s`, '_blank', 'noopener')
+    else if (audio.current) audio.current.currentTime = seconds
+  }, [link])
+
+  async function loadSample(next: Mode = 'Speech', play = false) {
     if (busy) return
-    reset()
-    setFileError('')
-    const sample = createSampleSession()
-    if (file) setRecording(n => n + 1)
+    if (isSample) {
+      openStudio(next)
+      if (play) {
+        seek(0)
+        audio.current?.play().catch(() => {})
+      }
+      return
+    }
+    let sound: Blob
+    try {
+      sound = await loadSampleAudio()
+    } catch {
+      setFileError('The sample did not load. Check your connection and try again.')
+      return
+    }
+    const sample = createSampleSession(sound)
+    clearRecording()
+    autoplay.current = play
     setFile(sample.file)
-    setPreview(undefined)
     setSpeech({ chunks: sample.chunks, candidates: sample.candidates, renames: {} })
     setSong(sample.song)
-    setSelected(null)
+    setSampleAnswer(sample.answer)
     setRevision(n => n + 1)
-    setSampleNote('Sample loaded (no API key needed). Rename speakers, try Search, or open Synced lyrics.')
+    openStudio(next)
+  }
+
+  function clearRecording() {
+    reset()
+    autoplay.current = false
+    setFileError('')
+    setLink(undefined)
+    setRecording(n => n + 1)
+    setPreview(undefined)
+    setSpeech(undefined)
+    setSelected(null)
+    setOnly('')
+    setMatches([])
+    setAnswerTimes([])
+    setSong(undefined)
+    setSampleAnswer(undefined)
   }
 
   function choose(next?: File) {
@@ -92,14 +165,41 @@ export default function App() {
     const issue = next ? checkFile(next) : ''
     setFileError(issue)
     if (issue) return
-    reset()
-    setSampleNote('')
-    if (file) setRecording(n => n + 1)
+    clearRecording()
     setFile(next)
-    setPreview(undefined)
-    setSpeech(undefined)
-    setSelected(null)
-    setSong(undefined)
+    if (next) openStudio(mode === 'Lyrics' ? 'Lyrics' : 'Speech')
+  }
+
+  function chooseVideo({ id, url }: { id: string; url: string }) {
+    if (busy) return
+    clearRecording()
+    setFile(undefined)
+    setLink({ id, url, offsetSeconds: 0 })
+    openStudio('Speech')
+  }
+
+  function addSpacesKey() {
+    dialog.current?.showModal()
+    document.getElementById('spaces-key')?.focus()
+  }
+
+  function chooseSpace(id: string) {
+    if (busy) return
+    const spacesKey = readKey('getxapi')
+    if (!spacesKey) return addSpacesKey()
+    clearRecording()
+    setFile(undefined)
+    openStudio('Speech')
+    setFetching(true)
+    run('Space download', async (_, signal, report) => {
+      try {
+        const audioFile = await fetchSpace(spacesKey, id, signal, report)
+        signal.throwIfAborted()
+        setFile(audioFile)
+      } finally {
+        setFetching(false)
+      }
+    }, true)
   }
 
   function changeMode(next: Mode) {
@@ -109,18 +209,34 @@ export default function App() {
     setSelected(null)
   }
 
-  function selectMode(next: Mode) {
+  function openStudio(next: Mode, focus = 'h2') {
     if (busy) return
     changeMode(next)
+    setHome(false)
     // Search jumps focus a specific turn instead of the mode heading.
     requestAnimationFrame(() => {
-      const heading = document.querySelector<HTMLElement>('#app > section:not([hidden]) > h2')
-      heading?.focus({ preventScroll: true })
-      heading?.scrollIntoView({ block: 'nearest' })
+      window.scrollTo(0, 0)
+      const page = document.querySelector('#app > section:not([hidden])')
+      const target = page?.querySelector<HTMLElement>(focus) ?? page?.querySelector('h2')
+      target?.focus({ preventScroll: true })
     })
   }
 
+  function goHome() {
+    setHome(true)
+    setPose('home')
+    window.scrollTo(0, 0)
+  }
+
   const processAudio: ProcessAudio = (message, process, complete) => {
+    if (link) {
+      run(message, async (key, signal) => {
+        const result = await process(key, link, signal)
+        signal.throwIfAborted()
+        complete([result])
+      })
+      return
+    }
     if (!file) {
       setFileError('Choose a recording first.')
       input.current?.focus()
@@ -136,21 +252,22 @@ export default function App() {
 
   function transcribe(options: TranscribeOptions) {
     processAudio('Transcription', (key, chunk, signal) =>
-      transcribeAudioChunk(key, chunk, { ...options, title, signal }), chunks => {
+      'url' in chunk ? transcribeVideo(key, chunk, { ...options, signal })
+        : transcribeAudioChunk(key, chunk, { ...options, title, signal }), chunks => {
       if (!chunks.some(chunk => chunk.turns.length)) throw new Error('No speech detected. Try another recording.')
-      setSampleNote('')
       setSpeech({ chunks, candidates: options.speakers ?? [], renames: {} })
       setSelected(null)
+      setOnly('')
       setRevision(n => n + 1)
       maybePromptStar()
     })
   }
 
   function rename(from: string, to: string) {
-    if (!speech || !file) return
+    if (!speech || !origin) return
     const name = cleanSpeaker(to)
     if (!name || name === from) return
-    const originals = buildTranscript(title, file.name, speech.chunks, speech.candidates)
+    const originals = buildTranscript(title, origin, speech.chunks, speech.candidates)
     const renames = new Map(Object.entries(speech.renames))
     for (const part of originals.parts) {
       for (const { speaker } of part.turns) {
@@ -159,13 +276,16 @@ export default function App() {
     }
     setSpeech({ ...speech, renames: Object.fromEntries(renames) })
     setSelected(null)
+    if (only === from) setOnly(name)
     setRevision(n => n + 1)
   }
 
   function jump(index: number) {
     changeMode('Speech')
+    setOnly('')
     setSelected(index)
-    if (audio.current && turns[index].start) audio.current.currentTime = timestampSeconds(turns[index].start)
+    // Opening a video for every match would pull the visitor away from the transcript.
+    if (turns[index].start && !link) seek(timestampSeconds(turns[index].start))
     requestAnimationFrame(() => {
       const turn = document.getElementById(`turn-${index}`)
       turn?.focus({ preventScroll: true })
@@ -183,118 +303,183 @@ export default function App() {
     }, true)
   }
 
-  const skipPlayer = file && <a className="skip-player" href="#recording-player">Skip to player</a>
+  // Keep the newest handlers reachable from one set of page listeners.
+  const actions = useRef({ choose, chooseVideo, openStudio, setDragging })
+  useEffect(() => { actions.current = { choose, chooseVideo, openStudio, setDragging } })
 
-  return <>
+  useEffect(() => {
+    let leaving = 0
+    const accepts = (event: DragEvent) => ['Files', 'text/uri-list'].some(type => event.dataTransfer?.types.includes(type))
+      && !(event.target instanceof Element && event.target.closest('input, textarea'))
+    function over(event: DragEvent) {
+      if (!accepts(event)) return
+      event.preventDefault()
+      clearTimeout(leaving)
+      actions.current.setDragging(true)
+    }
+    function leave() {
+      leaving = window.setTimeout(() => actions.current.setDragging(false), 80)
+    }
+    function drop(event: DragEvent) {
+      if (!accepts(event)) return
+      event.preventDefault()
+      actions.current.setDragging(false)
+      const files = event.dataTransfer!.files
+      if (!files.length) {
+        const video = readLink(event.dataTransfer!.getData('text/uri-list').split('\n').find(line => !line.startsWith('#')) ?? '')
+        if (video.kind === 'video') actions.current.chooseVideo(video)
+        else setFileError(video.kind === 'problem' ? video.message : 'Paste this link into the link box to continue.')
+      } else if (files.length === 1) actions.current.choose(files[0])
+      else setFileError('Drop one audio or video file at a time.')
+    }
+    function press(event: KeyboardEvent) {
+      const target = event.target as HTMLElement
+      if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing || document.querySelector('dialog[open]') ||
+        target.matches('input:not([type=range], [type=checkbox], [type=radio]), textarea, select')) return
+      const player = audio.current!
+      if (event.key === ' ') {
+        if (!player.src || target.matches('button, summary, a, input')) return
+        event.preventDefault()
+        if (player.paused) player.play().catch(() => {})
+        else player.pause()
+      } else if (event.key === '[' || event.key === ']') {
+        if (player.src) player.currentTime = Math.max(0, player.currentTime + (event.key === '[' ? -5 : 5))
+      } else if (event.key === '/') {
+        event.preventDefault()
+        actions.current.openStudio('Search', '#query')
+      } else if (/^[1-4]$/.test(event.key)) actions.current.openStudio(modes[Number(event.key) - 1])
+    }
+    window.addEventListener('dragover', over)
+    window.addEventListener('dragleave', leave)
+    window.addEventListener('drop', drop)
+    window.addEventListener('keydown', press)
+    return () => {
+      clearTimeout(leaving)
+      window.removeEventListener('dragover', over)
+      window.removeEventListener('dragleave', leave)
+      window.removeEventListener('drop', drop)
+      window.removeEventListener('keydown', press)
+    }
+  }, [])
+
+  const picker = (label: string, className = 'plain') => <label className={className} htmlFor="file">
+    <Icon name="upload" />{label}</label>
+  const start = <div className="cta">
+    <button type="button" className="primary" onClick={() => loadSample(mode, true)}><Icon name="play" />Play the sample</button>
+    {picker('Choose a file')}
+    <LinkBox open={chooseVideo} openSpace={chooseSpace} addKey={addSpacesKey} busy={busy} />
+  </div>
+
+  const privacy = <p className="note privacy">{link ? 'Your browser sends this link, the names and your questions straight to Google Gemini, which opens the video itself. It must be public. Results last until you replace it or reload.' : 'Your file stays on this device until you run a task. Then your browser sends the audio, names and transcript it needs straight to Google Gemini. Results last until you replace the file or reload.'}</p>
+
+  return <div className="app" data-view={home ? 'home' : 'studio'}>
+    <World audio={audio} source={previewSource} linked={!!link} turns={turns} ranges={ranges}
+      glide={mode === 'Search' || mode === 'Ask'} pose={home ? pose : 'studio'} />
+    <input className="file sr-only" type="file" id="file" ref={input} disabled={busy} aria-label="Choose an audio or video file"
+      aria-describedby="file-error" accept={['audio/*', 'video/*', ...extensions.map(ext => `.${ext}`)].join(',')}
+      onChange={event => {
+        const next = event.target.files?.[0]
+        if (next) choose(next)
+        event.target.value = ''
+      }} />
     <header>
-      <div className="mast">
-        <h1><Icon name="wave" />AuraScribe</h1>
-        <div role="group" aria-label="Mode" className="modes">
-          {modes.map(item => <button key={item} type="button" disabled={busy}
-            aria-pressed={mode === item} onClick={() => selectMode(item)}>{item}</button>)}
-        </div>
-        <div className="access">
-          <KeySettings dialog={dialog} cancel={reset} />
-          <a href="#cli" aria-label="Using a link? CLI, setup and FAQ" title="CLI, setup and FAQ"><Icon name="help" /></a>
-        </div>
+      <button type="button" className="brand" aria-label="AuraScribe home" onClick={goHome}><Logo />AuraScribe</button>
+      <nav aria-label="Workspace">
+        {modes.map(item => <button key={item} type="button" disabled={busy}
+          aria-current={!home && mode === item ? 'page' : undefined} onClick={() => openStudio(item)}>
+          <Icon name={icons[item]} />{item}</button>)}
+      </nav>
+      <a className="source" href={repoUrl} target="_blank" rel="noopener noreferrer" aria-label="Open source on GitHub"
+        title="Open source on GitHub"><Icon name="github" /><span>GitHub</span></a>
+      <div className="access">
+        <KeySettings dialog={dialog} cancel={reset} />
+        <a href="#cli" aria-label="Help: command line, setup and FAQ" title="Command line, setup and FAQ"><Icon name="help" /><span>Help</span></a>
       </div>
     </header>
-    <main id="app">
-      <div className="source">
-        <Spectrum audio={audio} source={previewSource} mode={modes.indexOf(mode)} busy={busy} />
-        <div className="dropzone" data-dragging={dragging}
-          onDragOver={event => { event.preventDefault(); setDragging(!busy) }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={event => {
-            event.preventDefault()
-            setDragging(false)
-            const files = event.dataTransfer.files
-            if (files.length === 1) choose(files[0])
-            else setFileError('Drop one local audio or video file at a time.')
-          }}>
-          {file && <strong>{file.name}</strong>}
-          <div className="file-actions">
-            <label className={file ? 'replace' : 'primary'} htmlFor="file">
-              <Icon name="upload" />{file ? 'Replace recording' : 'Choose file'}
-              <input type="file" id="file" ref={input} disabled={busy} aria-describedby="file-error"
-                accept={['audio/*', 'video/*', ...extensions.map(ext => `.${ext}`)].join(',')}
-                onChange={event => {
-                  const next = event.target.files?.[0]
-                  if (next) choose(next)
-                  event.target.value = ''
-                }} />
-            </label>
-            {file
-              ? <button type="button" disabled={busy} onClick={() => choose()}>Remove file</button>
+    <p role="alert" id="file-error">{fileError}</p>
+    {home
+      ? <Home start={start} setPose={setPose} open={next => loadSampleOrOpen(next)} own={opened && !isSample} />
+      : <main className="studio">
+        <aside aria-label="Recording">
+          <h1>{file ? isSample ? 'Harbor interview (sample)' : file.name
+            : link ? <a href={link.url} target="_blank" rel="noopener noreferrer">{title}</a> : fetching ? 'X Space' : 'No recording yet'}</h1>
+          {names.length > 0 && <Roster names={names} rename={rename} busy={busy} />}
+          {opened && <div className="tools">
+            {picker(isSample ? 'Use my own file' : 'Replace file')}
+            <button type="button" className="plain" disabled={busy} onClick={() => choose()}><Icon name="close" />Remove</button>
+          </div>}
+        </aside>
+        <div id="app" className="page">
+          <div role="status">{progress?.message ?? status}</div>
+          {progress && <div className="tools progress">
+            <progress aria-label="Processing" max={progress.total || 1}
+              value={progress.total ? progress.completed : undefined} />
+            <button type="button" className="plain" onClick={cancel}>Cancel task</button>
+          </div>}
+          <p role="alert">{error}</p>
+          <section hidden={mode !== 'Speech'} aria-labelledby="speech-title">
+            <h2 id="speech-title" tabIndex={-1}>{transcript ? 'Transcript' : opened ? 'Who said what?' : fetching ? 'Getting the Space.' : 'Start with a recording.'}</h2>
+            {speech?.chunks.map((chunk, index) => chunk.warning &&
+              <p key={index} className="error">Part {index + 1}: {chunk.warning}</p>)}
+            {!opened && (fetching ? <p>An hour of audio usually takes a few minutes. Keep this tab open.</p>
+              : <><p>Drop in audio or video, or hear how it works first.</p>{start}</>)}
+            {transcript && <SpeechResult key={revision} transcript={transcript} turns={turns} words={words} audio={audio}
+              selected={selected} rename={rename} seek={seek} busy={busy} mp3={link ? undefined : () => mp3()}
+              timestamps={timestamps} setTimestamps={setTimestamps} only={only} setOnly={setOnly} />}
+            {opened && !isSample && (transcript
+              ? <details className="again"><summary>Transcribe again</summary>
+                <SpeechSettings key={recording} busy={busy} transcribe={transcribe} /></details>
+              : <SpeechSettings key={recording} busy={busy} transcribe={transcribe} />)}
+            {!isSample && !transcript && !fetching && privacy}
+          </section>
+          <section hidden={mode !== 'Lyrics'} aria-labelledby="lyrics-title">
+            <h2 id="lyrics-title" tabIndex={-1}>{song ? 'Timed lines' : 'Lyrics, timed to the song.'}</h2>
+            {link && <p>Lyrics need the audio file, so each line can be timed.</p>}
+            {link && picker('Choose a file', 'primary')}
+            {!song && !link && <p>Get every sung line with its time, plus tempo, key and mood.</p>}
+            {!opened && start}
+            {song && <LyricsResult song={song} audio={audio} mp3={() => mp3()} busy={busy} />}
+            {isSample && <p className="note">The sample is speech, so these are its spoken lines. A song also gets sections, tempo, key and mood.</p>}
+            {file && !isSample && <button type="button" className={song ? 'plain' : 'primary'} disabled={busy} onClick={() =>
+              processAudio('Lyrics', async (key, chunk, signal) => {
+                if ('url' in chunk) throw new Error('Lyrics need the audio file.')
+                return transcribeLyrics(key, chunk, { title, signal })
+              },
+                chunks => { setSong(mergeLyrics(chunks)); maybePromptStar() })}>{song ? 'Generate again' : 'Generate lyrics'}</button>}
+            {!isSample && !song && !link && privacy}
+          </section>
+          <section hidden={mode !== 'Search'} aria-labelledby="search-title">
+            <h2 id="search-title" tabIndex={-1}>Find the moment.</h2>
+            {transcript ? <Search key={revision} transcript={transcript} turns={turns} busy={busy} run={run} jump={jump}
+              onMatches={setMatches} />
               : <>
-                <button type="button" disabled={busy} onClick={loadSample}>Try sample</button>
-                <span>or drop audio or video</span>
+                <p>Search needs a transcript first.</p>
+                {opened ? <button type="button" className="primary" disabled={busy} onClick={() => openStudio('Speech')}>Transcribe it</button> : start}
               </>}
-          </div>
-          <p role="alert" id="file-error">{fileError}</p>
+          </section>
+          <section hidden={mode !== 'Ask'} aria-labelledby="ask-title">
+            <h2 id="ask-title" tabIndex={-1}>Ask the recording.</h2>
+            {opened ? <Questions key={recording} busy={busy} processAudio={processAudio} sample={sampleAnswer}
+              seek={seek} onTimes={setAnswerTimes} /> : start}
+          </section>
         </div>
-        <p className="privacy">Your file stays local until you run a task. Your browser sends audio, names, prompts and transcript data directly to Google Gemini as needed. Results stay in this tab until you replace the file or reload.</p>
-      </div>
-      <div role="status">{progress?.message ?? (status || sampleNote)}</div>
-      {progress && <div className="actions progress">
-        <progress aria-label="Processing" max={progress.total || 1}
-          value={progress.total ? progress.completed : undefined} />
-        <button type="button" onClick={cancel}>Cancel task</button>
-      </div>}
-      <p role="alert">{error}</p>
-      <section hidden={mode !== 'Speech'} aria-labelledby="speech-title">
-        <h2 id="speech-title" tabIndex={-1}>Named <em>transcript</em></h2>
-        {skipPlayer}
-        {speech?.chunks.map((chunk, index) => chunk.warning &&
-          <p key={index} className="error">Part {index + 1}: {chunk.warning}</p>)}
-        {transcript && <SpeechResult key={revision} transcript={transcript} turns={turns} selected={selected}
-          rename={rename} seek={stamp => { if (audio.current) audio.current.currentTime = timestampSeconds(stamp) }}
-          busy={busy} timestamps={timestamps} mp3={() => mp3()} />}
-        <SpeechSettings key={recording} busy={busy} transcribe={transcribe}
-          timestamps={timestamps} setTimestamps={setTimestamps} />
-      </section>
-      <section hidden={mode !== 'Lyrics'} aria-labelledby="lyrics-title">
-        <h2 id="lyrics-title" tabIndex={-1}>Synced <em>lyrics</em></h2>
-        {skipPlayer}
-        {!song && <p>Generate timed lyrics, then select a line to hear it in the recording.</p>}
-        {song && <LyricsResult song={song} audio={audio} mp3={() => mp3()} busy={busy} />}
-        <button type="button" className="primary" disabled={busy} onClick={() =>
-          processAudio('Lyrics', (key, chunk, signal) => transcribeLyrics(key, chunk, { title, signal }),
-            chunks => { setSampleNote(''); setSong(mergeLyrics(chunks)); maybePromptStar() })}>Generate lyrics</button>
-      </section>
-      <section hidden={mode !== 'Search'} aria-labelledby="search-title">
-        <h2 id="search-title" tabIndex={-1}>Search <em>transcript</em></h2>
-        {skipPlayer}
-        {transcript ? <Search key={revision} transcript={transcript} turns={turns} busy={busy} run={run} jump={jump} />
-          : <>
-            <p>Start with a transcript to search by topic or speaker.</p>
-            <button type="button" className="primary" onClick={() => selectMode('Speech')}>Go to Speech</button>
-          </>}
-      </section>
-      <section hidden={mode !== 'Audio Q&A'} aria-labelledby="ask-title">
-        <h2 id="ask-title" tabIndex={-1}>Audio <em>Q&amp;A</em></h2>
-        {skipPlayer}
-        <Questions key={recording} busy={busy} processAudio={processAudio} />
-      </section>
-    </main>
-    <div className="dock">
-      {file
-        ? <div id="recording-player" tabIndex={-1} className="transport" role="group" aria-label="Recording playback">
-          <audio preload="metadata" aria-label="Recording playback" ref={audio} onError={() => setPlayerError(true)} />
-          {playerError
-            ? <div className="actions">
-              <span>Playback unavailable for this format.</span>
-              {!preview && <button type="button" onClick={() => mp3(true)} disabled={busy}>Prepare MP3 player</button>}
-            </div>
-            : <Player audio={audio} key={recording} />}
-        </div>
-        : <div className="dock-links">
-          <a href="#cli"><Icon name="terminal" />Using a link?</a>
-          <a href="#setup">Setup</a>
-          <a href="#questions-title">FAQ</a>
-        </div>}
-    </div>
-    <StarToast open={starOpen} onClose={() => setStarOpen(false)} />
+      </main>}
     <Help />
-  </>
+    <div id="recording-player" hidden={!file} tabIndex={-1} className="transport" role="group" aria-label="Recording playback">
+      <audio preload="auto" aria-label="Recording playback" ref={audio} onError={() => { if (file) setPlayerError(true) }} />
+      {playerError
+        ? <>
+          <span>This browser cannot play the format.</span>
+          {!preview && <button type="button" className="plain" onClick={() => mp3(true)} disabled={busy}>Make it playable</button>}
+        </>
+        : <Player audio={audio} key={recording} />}
+    </div>
+    <div className="drop" hidden={!dragging} aria-hidden="true"><strong>{busy ? 'Finish or cancel the current task first' : 'Drop it here'}</strong></div>
+    <StarToast open={starOpen} onClose={() => setStarOpen(false)} />
+  </div>
+
+  function loadSampleOrOpen(next: Mode) {
+    if (opened) openStudio(next)
+    else void loadSample(next)
+  }
 }

@@ -4,6 +4,12 @@ export interface AudioChunk {
   mimeType: string
 }
 
+/** A public video that Gemini reads from its address. */
+export interface VideoLink {
+  url: string
+  offsetSeconds: 0
+}
+
 export interface TranscribeOptions {
   mode?: 'smart' | 'verbatim'
   vocabulary?: string[]

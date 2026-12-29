@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react'
+import { useEffect, useState, type CSSProperties, type RefObject } from 'react'
 import { Icon } from './Icon'
 
 function clock(seconds: number) {
@@ -43,19 +43,20 @@ export function Player({ audio }: { audio: RefObject<HTMLAudioElement | null> })
   }
 
   return <>
-    <button type="button" className="play" aria-label={playing ? 'Pause' : 'Play'} onClick={toggle}>
+    <button type="button" className="primary play" aria-label={playing ? 'Pause' : 'Play'} onClick={toggle}>
       <Icon name={playing ? 'pause' : 'play'} />
     </button>
     <span>{clock(position)}</span>
     <input aria-label="Seek recording" className="seek" type="range" min={0} max={duration || 1}
-      step="any" disabled={!duration} value={position} aria-valuetext={clock(position)}
+      step="any" disabled={!duration} value={position}
+      style={{ '--at': `${duration ? position / duration * 100 : 0}%` } as CSSProperties} aria-valuetext={clock(position)}
       onChange={event => { audio.current!.currentTime = event.currentTarget.valueAsNumber }} />
     <span>{duration ? clock(duration) : '--:--'}</span>
-    <select aria-label="Playback speed" value={speed}
+    <select className="speed" aria-label="Playback speed" value={speed}
       onChange={event => { audio.current!.playbackRate = Number(event.target.value) }}>
       {[0.5, 0.75, 1, 1.25, 1.5, 2].map(rate => <option key={rate} value={rate}>{rate}×</option>)}
     </select>
-    <button type="button" aria-label={muted ? 'Unmute' : 'Mute'}
+    <button type="button" className="plain" aria-label={muted ? 'Unmute' : 'Mute'}
       onClick={() => { audio.current!.muted = !muted }}>
       <Icon name={muted ? 'mute' : 'volume'} />
     </button>

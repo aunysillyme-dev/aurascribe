@@ -1,48 +1,53 @@
-import type { Lyrics, TranscribedChunk } from './lib/types'
+import type { Pose } from './braid'
+import { turnStamp } from './lib/format'
+import type { Lyrics, TranscribedChunk, Turn, Word } from './lib/types'
+import type { Answer } from './Questions'
+import { sampleWords } from './sampleWords'
+import { expandShape, type Range } from './voice'
 
-function buildSampleWav(durationSeconds = 14, sampleRate = 16000): Uint8Array<ArrayBuffer> {
-  const count = durationSeconds * sampleRate
-  const buffer = new ArrayBuffer(44 + count * 2)
-  const view = new DataView(buffer)
-  const write = (offset: number, text: string) => {
-    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i))
-  }
-  write(0, 'RIFF')
-  view.setUint32(4, 36 + count * 2, true)
-  write(8, 'WAVEfmt ')
-  view.setUint32(16, 16, true)
-  view.setUint16(20, 1, true)
-  view.setUint16(22, 1, true)
-  view.setUint32(24, sampleRate, true)
-  view.setUint32(28, sampleRate * 2, true)
-  view.setUint16(32, 2, true)
-  view.setUint16(34, 16, true)
-  write(36, 'data')
-  view.setUint32(40, count * 2, true)
+const people = ['Maya', 'Sam']
+const lines = sampleWords.map((words, i) => ({
+  speaker: people[i % 2],
+  text: words.map(([text]) => text).join(' '),
+  start_ms: words[0][1],
+  end_ms: words.at(-1)![2],
+}))
 
-  const chords = [
-    [293.66, 369.99, 440.0],
-    [246.94, 329.63, 440.0],
-    [196.0, 293.66, 392.0],
-    [220.0, 329.63, 440.0],
-  ]
-  for (let i = 0; i < count; i++) {
-    const t = i / sampleRate
-    const bar = Math.floor(t / 3.5) % chords.length
-    const [f1, f2, f3] = chords[bar]
-    const pulse = 0.55 + 0.45 * Math.sin(2 * Math.PI * 1.8 * t)
-    const fadeIn = Math.min(1, t / 0.25)
-    const fadeOut = Math.min(1, (durationSeconds - t) / 0.4)
-    const env = fadeIn * fadeOut * pulse
-    const sample =
-      (Math.sin(2 * Math.PI * f1 * t) * 0.45 +
-        Math.sin(2 * Math.PI * f2 * t) * 0.32 +
-        Math.sin(2 * Math.PI * f3 * t) * 0.23) *
-      env *
-      0.24
-    view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, sample)) * 0x7fff, true)
-  }
-  return new Uint8Array(buffer)
+export const sampleTurns: Turn[] = lines.map(({ speaker, text, start_ms, end_ms }) =>
+  ({ speaker, text, start: turnStamp(start_ms, true), end: turnStamp(end_ms, true) }))
+
+const range = (index: number): Range => [lines[index].start_ms / 1000, lines[index].end_ms / 1000]
+const [, lightStart, lightEnd] = sampleWords[3].find(([text]) => text.startsWith('light'))!
+
+/** Where the landing page points the camera as each feature scrolls past. */
+export const sampleBeats: Partial<Record<Pose, { time: number; ranges?: Range[] }>> = {
+  home: { time: 0 },
+  who: { time: range(1)[0] },
+  search: { time: lightStart / 1000, ranges: [[lightStart / 1000, lightEnd / 1000]] },
+  ask: { time: range(3)[0] + 0.9, ranges: [range(3)] },
+  lyrics: { time: range(2)[0] },
+  end: { time: 5 },
+  studio: { time: 0 },
+}
+
+let sound: Promise<Blob> | undefined
+
+export function loadSampleAudio() {
+  sound ??= fetch('/sample.mp3').then(response => {
+    if (!response.ok) throw new Error('Sample unavailable')
+    return response.blob()
+  }).catch(error => {
+    sound = undefined
+    throw error
+  })
+  return sound
+}
+
+/** The sample's outline, measured ahead of time so the landing page needs no audio. */
+export async function loadSampleShape() {
+  const response = await fetch('/sample-shape.bin')
+  if (!response.ok) throw new Error('Sample outline unavailable')
+  return expandShape(new Uint8Array(await response.arrayBuffer()))
 }
 
 export interface SampleSession {
@@ -50,81 +55,29 @@ export interface SampleSession {
   chunks: TranscribedChunk[]
   candidates: string[]
   song: Lyrics
+  answer: Answer
 }
 
-export function createSampleSession(): SampleSession {
-  const file = new File([buildSampleWav()], 'Launch-Space-Sample.wav', { type: 'audio/wav' })
-  const candidates = ['Maya', 'Sam']
-  const chunks: TranscribedChunk[] = [
-    {
-      model: 'sample-preview',
-      offsetSeconds: 0,
-      names: { 'Speaker 1': 'Maya', 'Speaker 2': 'Sam' },
-      words: [],
-      turns: [
-        {
-          speaker: 'Speaker 1',
-          start: '00:00',
-          end: '00:03',
-          text: 'Welcome to the AuraScribe sample Space. Try clicking any speaker name to rename them across the whole transcript.',
-        },
-        {
-          speaker: 'Speaker 2',
-          start: '00:03',
-          end: '00:06',
-          text: 'Every turn keeps exact timestamps for SRT and WebVTT captions, plus clean Markdown ready to paste into docs.',
-        },
-        {
-          speaker: 'Speaker 1',
-          start: '00:06',
-          end: '00:09',
-          text: 'Open the Search tab and look up SQLite or captions, or filter to Maya to jump straight to that moment in the player.',
-        },
-        {
-          speaker: 'Speaker 2',
-          start: '00:09',
-          end: '00:12',
-          text: 'In the CLI, AuraScribe indexes hours of recordings into a local SQLite database and exposes them to coding agents over MCP.',
-        },
-        {
-          speaker: 'Speaker 1',
-          start: '00:12',
-          end: '00:14',
-          text: 'Switch to the Lyrics tab too to test click-to-seek synced LRC and SRT export with no API key required.',
-        },
-      ],
+export function createSampleSession(audio: Blob): SampleSession {
+  const speakers = ['Speaker 1', 'Speaker 2']
+  const words: Word[] = sampleWords.flat().map(([text, start_ms, end_ms]) => ({ text, start_ms, end_ms }))
+  return {
+    file: new File([audio], 'Harbor interview.mp3', { type: 'audio/mpeg' }),
+    candidates: people,
+    chunks: [{
+      model: 'sample-preview', offsetSeconds: 0, words,
+      names: { 'Speaker 1': people[0], 'Speaker 2': people[1] },
+      turns: sampleTurns.map((turn, i) => ({ ...turn, speaker: speakers[i % 2] })),
+    }],
+    song: {
+      title: 'Harbor interview', bpm: '', key: '', mood: '', words: [],
+      sections: [{ label: '', lines: lines.map(line => line.text) }],
+      aligned: lines.map(({ text, start_ms, end_ms }) => ({ section: '', text, start_ms, end_ms })),
     },
-  ]
-
-  const song: Lyrics = {
-    title: 'Lantern (Sample)',
-    bpm: '108',
-    key: 'D major',
-    mood: 'Warm acoustic',
-    sections: [
-      {
-        label: 'Verse 1',
-        lines: [
-          'One lantern by the window keeps the midnight clear',
-          'Static fades to melody as quiet voices near',
-        ],
-      },
-      {
-        label: 'Chorus',
-        lines: [
-          'Every word lands right on time across the glowing line',
-          'Press a lyric, hear the chord, the whole track stays aligned',
-        ],
-      },
-    ],
-    words: [],
-    aligned: [
-      { section: 'Verse 1', start_ms: 0, end_ms: 3500, text: 'One lantern by the window keeps the midnight clear' },
-      { section: 'Verse 1', start_ms: 3500, end_ms: 7000, text: 'Static fades to melody as quiet voices near' },
-      { section: 'Chorus', start_ms: 7000, end_ms: 10500, text: 'Every word lands right on time across the glowing line' },
-      { section: 'Chorus', start_ms: 10500, end_ms: 14000, text: 'Press a lyric, hear the chord, the whole track stays aligned' },
-    ],
+    answer: {
+      sample: true,
+      question: 'When did Sam know he’d be okay?',
+      text: `When he saw the harbor light, at ${turnStamp(Math.floor(lines[3].start_ms / 1000) * 1000)}. He says he just started laughing.`,
+    },
   }
-
-  return { file, chunks, candidates, song }
 }

@@ -43,7 +43,7 @@ I kept switching between local Whisper scripts for files, paid transcription app
 
 ### Try in 10 seconds (Browser)
 
-Open **[aurascribe.aunysillyme.dev](https://aurascribe.aunysillyme.dev)** and click **Try sample** to test speaker renaming, search, and synced lyrics immediately with no API key. Add your Gemini API key when ready to process your own files directly from your browser.
+Open **[aurascribe.aunysillyme.dev](https://aurascribe.aunysillyme.dev)** and click **Play the sample** to test speaker renaming, search, and synced lyrics immediately with no API key. Add your Gemini API key when ready to process your own files directly from your browser.
 
 ### Try in your terminal (macOS, Linux, Windows)
 
@@ -55,12 +55,12 @@ Or install the standalone Rust binary directly:
 
 ```bash
 # macOS and Linux
-curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash
+curl -fsSL https://aurascribe.aunysillyme.dev/install.sh | bash
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.ps1 | iex
+irm https://aurascribe.aunysillyme.dev/install.ps1 | iex
 ```
 
 **For agents:** Read [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), or launch the embedded stdio MCP server with `aurascribe mcp`.
@@ -217,7 +217,7 @@ For hosted media, install `yt-dlp` before the transcription step. This example r
 ```yaml
 - uses: actions/checkout@v7
 - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-- uses: aunysillyme-dev/aurascribe@v0.2.0
+- uses: aunysillyme-dev/aurascribe@v0.3.0
   with:
     input: "interview.mp4"
     speakers: "Host Name,Guest Name"
@@ -247,11 +247,11 @@ With a local checkout, start Claude Code with `claude --plugin-dir ./plugins/cla
 
 
 ### How do I transcribe an audio or video file longer than 15 minutes with speaker labels?
-Install FFmpeg with ffprobe. AuraScribe splits recordings longer than 14 minutes or larger than 12 MiB and transcribes the parts in parallel. Speaker numbers restart per part. Only confident name matches carry across parts. Run `aurascribe transcribe long_video.mp4 --speakers "Host,Guest" --out out.md`.
+Install FFmpeg with ffprobe. AuraScribe splits recordings longer than 14 minutes or larger than 12 MiB and transcribes the parts in parallel. Speaker numbers restart per part. A name is used only when the recording proves it, such as "I'm Maya". Other voices stay unconfirmed for you to name. Run `aurascribe transcribe long_video.mp4 --speakers "Host,Guest" --out out.md`.
 
 ### Can AuraScribe transcribe YouTube links, X Spaces, and recorded meetings?
 - **YouTube, Loom, Vimeo and other supported sites:** Pass the URL directly when `yt-dlp` is installed on your machine.
-- **X Spaces:** Use a public replay that your installed version of `yt-dlp` supports, or supply the saved recording. Add speaker names with `--speakers`.
+- **X Spaces:** Use a public replay with `yt-dlp` 2026.12.12 or newer, or supply the saved recording. Add speaker names with `--speakers`.
 - **Meetings:** Pass downloaded Zoom, Google Meet, Microsoft Teams, or Riverside recording files or direct download links.
 
 ### How do I keep technical terms, brand names, and speaker names spelled accurately?

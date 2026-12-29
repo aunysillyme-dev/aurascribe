@@ -59,7 +59,7 @@
           },
           "out": {
             "type": "string",
-            "description": "A file or directory. Omit for <Title> Transcript.<ext>, or use - for inline output."
+            "description": "A file whose extension matches format, or a directory, inside the server's output folder. Omit for <Title> Transcript.<ext>, or use - for inline output."
           },
           "save_audio": {
             "type": [
@@ -68,9 +68,14 @@
             ],
             "description": "MP3 output file or directory. Use true or an empty string for <Title> Audio.mp3, false to skip."
           },
+          "overwrite": {
+            "type": "boolean",
+            "default": false,
+            "description": "Replace an existing file at an explicit out or save_audio path. Accepted only when the user started the server with AURASCRIBE_MCP_OVERWRITE=1."
+          },
           "index_db": {
             "type": "string",
-            "description": "Optional SQLite index path for hybrid semantic search",
+            "description": "Optional SQLite index path (.db, .sqlite or .sqlite3) inside the server's output folder, for hybrid semantic search",
             "minLength": 1
           },
           "response_format": {
@@ -125,11 +130,16 @@
           },
           "out": {
             "type": "string",
-            "description": "File or directory, or - for inline text. Defaults to <Title> Lyrics.md, <Title>.lrc or <Title> Lyrics.srt."
+            "description": "File whose extension matches format, or a directory, inside the server's output folder. Use - for inline text. Defaults to <Title> Lyrics.md, <Title>.lrc or <Title> Lyrics.srt."
           },
           "save_audio": {
             "type": ["string", "boolean"],
             "description": "128 kbps MP3 path or existing directory, true for <Title> Audio.mp3, false to skip."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "default": false,
+            "description": "Replace an existing file at an explicit out or save_audio path. Accepted only when the user started the server with AURASCRIBE_MCP_OVERWRITE=1."
           },
           "model": {
             "type": "string",

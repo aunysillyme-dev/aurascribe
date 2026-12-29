@@ -4,16 +4,15 @@ use reqwest::Url;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use tempfile::TempDir;
 
 use crate::format::{
     default_audio_filename, default_transcript_filename, format_hms, merge_consecutive_turns,
     parse_raw_turns, render_named_transcript, shift_turn_timestamps, NamedTranscriptMeta,
     OutputFormat, PartSection, Turn,
 };
-use crate::gemini::{GeminiClient, TranscribeOptions};
+use crate::gemini::{check_model, GeminiClient, TranscribeOptions};
 use crate::index::{index_passages, TranscriptIndex};
-use crate::media::{prepare_chunks, resolve_input, PreparedMp3, CHUNK_SECS};
+use crate::media::{prepare_chunks, private_temp_dir, resolve_input, PreparedMp3, CHUNK_SECS};
 
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
@@ -30,6 +29,8 @@ pub struct PipelineConfig {
     pub embed_dim: usize,
     pub model: String,
     pub save_audio: Option<PathBuf>,
+    /// Replace an existing file when `save_audio` names one.
+    pub overwrite_audio: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,24 +72,21 @@ pub async fn run_transcription_pipeline_with_progress(
         cfg.mode != "smart" || !matches!(cfg.format, OutputFormat::Srt | OutputFormat::Vtt),
         "Captions require word timestamps. Use --mode verbatim with SRT or WebVTT."
     );
+    check_model(&cfg.model)?;
     let mut warnings = Vec::new();
-    let tmp = TempDir::new()?;
+    let tmp = private_temp_dir()?;
     let resolved = resolve_input(&cfg.input, tmp.path()).await?;
     let title = cfg.title_override.clone().unwrap_or(resolved.title);
 
-    // FFmpeg and ffprobe are blocking subprocesses. Leave runtime workers
-    // available for MCP ping and cancellation while media is prepared.
-    let requested = cfg.save_audio.clone();
-    let audio_name = default_audio_filename(&title);
     let source_path = resolved.local_audio_path;
-    let (_tmp, chunks, audio) = tokio::task::spawn_blocking(move || {
-        let audio = requested
-            .map(|path| PreparedMp3::new(&source_path, &path, &audio_name, true))
-            .transpose()?;
-        let chunks = prepare_chunks(&source_path, tmp.path())?;
-        Ok::<_, anyhow::Error>((tmp, chunks, audio))
-    })
-    .await??;
+    let audio = match &cfg.save_audio {
+        Some(path) => {
+            let name = default_audio_filename(&title);
+            Some(PreparedMp3::new(&source_path, path, &name, true, cfg.overwrite_audio).await?)
+        }
+        None => None,
+    };
+    let chunks = prepare_chunks(&source_path, tmp.path()).await?;
 
     let candidate_speakers = unique_terms(
         cfg.speakers
@@ -187,7 +185,29 @@ async fn finish_transcript(
     let mut medium_confidence = 0usize;
     let mut unconfirmed = 0usize;
 
-    for (idx, result) in results.into_iter().enumerate() {
+    let texts: Vec<String> = results
+        .iter()
+        .map(|result| {
+            result
+                .as_ref()
+                .map_or(String::new(), |(text, _)| text.clone())
+        })
+        .collect();
+    let speaker_maps = stream::iter(texts)
+        .map(|text| {
+            let (names, title) = (&candidate_speakers, &title);
+            async move {
+                let detected = detected_speakers(&parse_raw_turns(&text));
+                client
+                    .attribute_speakers(&text, &detected, names, title)
+                    .await
+            }
+        })
+        .buffered(cfg.concurrency)
+        .collect::<Vec<_>>()
+        .await;
+
+    for (idx, (result, speaker_map)) in results.into_iter().zip(speaker_maps).enumerate() {
         let (raw_text, used_model) = match result {
             Ok(output) => output,
             Err(err) => {
@@ -220,30 +240,14 @@ async fn finish_transcript(
             }
         }
         raw_turns_count += turns.len();
-        let detected: Vec<String> = turns
-            .iter()
-            .map(|t| t.speaker.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-
-        let spk_map = if candidate_speakers.is_empty() || detected.is_empty() {
+        let detected = detected_speakers(&turns);
+        let spk_map = speaker_map.unwrap_or_else(|err| {
+            warnings.push(format!(
+                "Speaker attribution failed for part {}: {err:#}",
+                idx + 1
+            ));
             HashMap::new()
-        } else {
-            match client
-                .attribute_speakers(&raw_text, &detected, &candidate_speakers, &title)
-                .await
-            {
-                Ok(map) => map,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Speaker attribution failed for part {}: {err:#}",
-                        idx + 1
-                    ));
-                    HashMap::new()
-                }
-            }
-        };
+        });
 
         let mut ordered_map = Vec::new();
         let mut names = HashMap::new();
@@ -381,6 +385,11 @@ async fn finish_transcript(
         indexed_doc_id,
         audio_path,
     })
+}
+
+fn detected_speakers(turns: &[Turn]) -> Vec<String> {
+    let labels: BTreeSet<_> = turns.iter().map(|turn| turn.speaker.clone()).collect();
+    labels.into_iter().collect()
 }
 
 fn open_index(path: &Path) -> Result<TranscriptIndex> {
@@ -529,7 +538,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_part_preserves_speech_and_timing_without_replacing_the_index() {
         let client = GeminiClient::new("unused".into()).unwrap();
-        let dir = TempDir::new().unwrap();
+        let dir = private_temp_dir().unwrap();
         let db_path = dir.path().join("nested/archive.db");
         let cfg = PipelineConfig {
             input: "https://example.com/audio.wav?part=123".into(),
@@ -545,6 +554,7 @@ mod tests {
             embed_dim: 768,
             model: "primary".into(),
             save_audio: None,
+            overwrite_audio: true,
         };
         let recording = Recording {
             title: "A long recording".into(),

@@ -10,10 +10,7 @@ on:
         description: "Release tag (e.g. v0.1.4)"
         required: true
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
@@ -23,15 +20,17 @@ jobs:
   prepare:
     if: github.repository == 'aunysillyme-dev/aurascribe' && !contains(github.event.head_commit.message, '[skip release]')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.ver.outputs.tag }}
       version: ${{ steps.ver.outputs.version }}
       ref: ${{ steps.ver.outputs.ref }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - name: Verify package contents and workspace versions
@@ -90,28 +89,36 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       - name: Build release binary
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           cargo build --locked --release --target ${{ matrix.target }}
-          test "$(target/${{ matrix.target }}/release/aurascribe --version)" = "aurascribe ${{ needs.prepare.outputs.version }}"
+          test "$(target/${{ matrix.target }}/release/aurascribe --version)" = "aurascribe $VERSION"
       - name: Package tarball and SHA256 checksum
         run: |
           FILE="aurascribe-${{ matrix.target }}.tar.gz"
           tar -czf "$FILE" -C target/${{ matrix.target }}/release aurascribe
           sha256sum "$FILE" > "${FILE}.sha256"
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: aurascribe-${{ matrix.target }}.tar.gz
       - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           make_latest: "false"
@@ -124,18 +131,26 @@ jobs:
     # Intel runner on purpose: jobs on the arm64 pool were repeatedly cancelled
     # after 15 minutes without a runner. It cross-compiles the arm64 target.
     runs-on: macos-15-intel
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Build ARM64 and x64 release binaries
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           cargo build --locked --release --target aarch64-apple-darwin
           cargo build --locked --release --target x86_64-apple-darwin
-          test "$(target/x86_64-apple-darwin/release/aurascribe --version)" = "aurascribe ${{ needs.prepare.outputs.version }}"
+          test "$(target/x86_64-apple-darwin/release/aurascribe --version)" = "aurascribe $VERSION"
       - name: Package tarballs and SHA256 checksums
         run: |
           for T in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -144,11 +159,11 @@ jobs:
             shasum -a 256 "$FILE" > "${FILE}.sha256"
           done
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: aurascribe-*-apple-darwin.tar.gz
       - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           make_latest: "false"
@@ -161,19 +176,27 @@ jobs:
   build-windows:
     needs: prepare
     runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
       - name: Build Windows x64 release binary
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         shell: pwsh
         run: |
           cargo build --locked --release --target x86_64-pc-windows-msvc
           $ver = (& target\x86_64-pc-windows-msvc\release\aurascribe.exe --version).Trim()
-          if ($ver -ne "aurascribe ${{ needs.prepare.outputs.version }}") {
+          if ($ver -ne "aurascribe $env:VERSION") {
             throw "Unexpected version output: $ver"
           }
       - name: Package zip and SHA256 checksum
@@ -184,11 +207,11 @@ jobs:
           $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText("$PWD\$file.sha256", "$hash  $file`n")
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: aurascribe-x86_64-pc-windows-msvc.zip
       - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           make_latest: "false"
@@ -224,10 +247,11 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.ref }}
-      - uses: actions/setup-node@v7
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"

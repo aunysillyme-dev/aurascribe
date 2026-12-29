@@ -2,6 +2,24 @@
 
 All notable changes to AuraScribe are documented in this file.
 
+## [Unreleased]
+
+## [0.3.0] - 2026-12-29
+
+### Added
+- `overwrite` for `transcribe_media` and `transcribe_lyrics`, honored when the MCP server starts with `AURASCRIBE_MCP_OVERWRITE=1`, and `AURASCRIBE_MCP_ROOT` to choose the folder the server writes in.
+
+### Changed
+- The MCP server writes only inside its output folder, with a matching extension, and keeps existing files by default. Hidden names and agent instruction files are reserved.
+- Audio analysis accepts files that `ffprobe` confirms as audio, and direct downloads connect to public addresses. Set `AURASCRIBE_ALLOW_PRIVATE_HOSTS=1` for private ones.
+- Speakers are named only with proof from the transcript.
+- On Windows, characters that file names cannot hold become hyphens in default names.
+- X Spaces need yt-dlp 2026.12.12 or newer, which reads the longer Space IDs. The error message and install guide say so.
+
+### Security
+- Titles, search results and transcripts print without terminal control characters. Links in titles stay plain text in Markdown headers. Working folders and indexes are readable only by your user.
+- Cancelling a call or stopping AuraScribe, including by closing its terminal, stops FFmpeg and removes the working folder.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

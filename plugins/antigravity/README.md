@@ -6,7 +6,7 @@ Fast audio and video transcription, speaker-named Markdown grouping, audio analy
 
 1. Install the `aurascribe` binary:
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/aunysillyme-dev/aurascribe/main/scripts/install.sh | bash
+   curl -fsSL https://aurascribe.aunysillyme.dev/install.sh | bash
    ```
 2. Export your Gemini API key (`GEMINI_API_KEY`) in your environment.
 3. Enable the AuraScribe plugin in Antigravity Customizations.

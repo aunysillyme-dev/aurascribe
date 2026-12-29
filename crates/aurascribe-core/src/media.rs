@@ -1,10 +1,14 @@
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::{Client, Url};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::{NamedTempFile, TempDir, TempPath};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+
+use crate::format::single_line;
 
 pub(crate) const MAX_INLINE_BYTES: u64 = 12 * 1024 * 1024;
 pub(crate) const CHUNK_SECS: u64 = 840;
@@ -17,6 +21,43 @@ const FEED_ERROR: &str =
     "RSS and Atom feeds contain multiple episodes. Pass a single episode's direct audio enclosure URL.";
 const PLAYLIST_ERROR: &str =
     "Playlists are unsupported. Pass a single recording URL or a local audio/video file.";
+
+/// Recordings are private, so close the working folder to other local users.
+pub(crate) fn private_temp_dir() -> std::io::Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.prefix("aurascribe-").tempdir()
+}
+
+/// A media program that stops with its job. Dropping it waits until the program
+/// is gone, so it cannot add files to a folder that is being removed.
+struct Tool(Child);
+
+impl Drop for Tool {
+    fn drop(&mut self) {
+        // A finished program has nothing left to kill.
+        if self.0.start_kill().is_err() {
+            return;
+        }
+        for _ in 0..1_000 {
+            if !matches!(self.0.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Run a media program to its end and return its exit status and output.
+async fn run_tool(command: &mut Command) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+    let mut tool = Tool(command.stdout(Stdio::piped()).kill_on_drop(true).spawn()?);
+    let mut output = Vec::new();
+    if let Some(mut stdout) = tool.0.stdout.take() {
+        stdout.read_to_end(&mut output).await?;
+    }
+    Ok((tool.0.wait().await?, output))
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedSource {
@@ -112,6 +153,69 @@ fn check_url(url: &Url) -> Result<()> {
     }
 }
 
+/// Report whether an address is outside the local machine and its networks.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || a == 0
+                || a >= 224 // Multicast, reserved and broadcast
+                || (a == 100 && b & 0xc0 == 64) // Carrier-grade NAT
+                || (a, b, c) == (192, 0, 0))
+        }
+        IpAddr::V6(v6) => {
+            // Mapped, translated and tunnelled addresses reach an IPv4 host.
+            let v4 = |high: u16, low: u16| {
+                is_public(Ipv4Addr::from_bits(u32::from(high) << 16 | u32::from(low)).into())
+            };
+            match v6.segments() {
+                [0, 0, 0, 0, 0, 0 | 0xffff, high, low] => v4(high, low),
+                [0x64, 0xff9b, 0, 0, 0, 0, high, low] => v4(high, low),
+                [0x2002, high, low, ..] => v4(high, low),
+                // Ordinary global addresses. Excludes local, link-local and multicast.
+                [first, ..] => first & 0xe000 == 0x2000,
+            }
+        }
+    }
+}
+
+/// Accepts or refuses an address before a connection. `None` skips the lookup.
+type AddressCheck<'a> = Option<&'a (dyn Fn(SocketAddr) -> bool + Send + Sync)>;
+
+/// Build a client that connects only to the addresses checked here, so a
+/// second DNS answer cannot redirect the request.
+async fn checked_client(url: &Url, check: AddressCheck<'_>) -> Result<Client> {
+    let mut builder = media_client();
+    if let Some(allowed) = check {
+        let host = url.host_str().context("Missing media host")?;
+        let port = url.port_or_known_default().context("Missing media port")?;
+        let private = || {
+            format!("{host} is a private or local network address. Set AURASCRIBE_ALLOW_PRIVATE_HOSTS=1 to allow it.")
+        };
+        // Refuse these names even when only a proxy could resolve them.
+        let name = host.trim_end_matches('.');
+        ensure!(
+            name != "localhost" && !name.ends_with(".localhost"),
+            private()
+        );
+        let addresses: Vec<_> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
+            .await
+            .with_context(|| {
+                format!("Cannot resolve {host}. Check the link. If only your HTTP proxy can resolve it, set AURASCRIBE_ALLOW_PRIVATE_HOSTS=1.")
+            })?
+            .collect();
+        ensure!(
+            !addresses.is_empty() && addresses.iter().all(|&address| allowed(address)),
+            private()
+        );
+        builder = builder.resolve_to_addrs(host, &addresses);
+    }
+    Ok(builder.build()?)
+}
+
 // Sniff a bounded prefix too, since some CDNs return generic or incorrect types.
 fn is_html(content_type: &str, prefix: &[u8]) -> Result<bool> {
     let text = String::from_utf8_lossy(prefix);
@@ -177,12 +281,30 @@ fn check_local(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Confirm that a local file is audio by name and content. Return its MIME type.
+pub async fn check_audio(path: &Path) -> Result<&'static str> {
+    let mime = detect_mime(path);
+    ensure!(
+        mime.starts_with("audio/"),
+        "Analysis requires an audio file ending in .mp3, .wav, .m4a, .aac, .flac, .ogg, .opus or .aiff"
+    );
+    check_local(path)?;
+    ensure!(
+        probe_media(path).await?.has_audio,
+        "ffprobe found no audio in {}. Install FFmpeg with ffprobe and choose an audio recording.",
+        path.display()
+    );
+    Ok(mime)
+}
+
 pub async fn resolve_input(input: &str, work_dir: &Path) -> Result<ResolvedSource> {
     if input.contains("://") {
         let url = Url::parse(input.trim()).context("Invalid media URL")?;
-        let client = media_client().build()?;
+        let private = std::env::var_os("AURASCRIBE_ALLOW_PRIVATE_HOSTS").is_some_and(|v| v == "1");
+        let public_only = |address: SocketAddr| is_public(address.ip());
+        let check: AddressCheck = if private { None } else { Some(&public_only) };
         // One deadline for the full chain, including any handoff to yt-dlp.
-        return tokio::time::timeout(DOWNLOAD_TIMEOUT, resolve_remote(&client, &url, work_dir))
+        return tokio::time::timeout(DOWNLOAD_TIMEOUT, resolve_remote(&url, work_dir, check))
             .await
             .context("Timed out downloading media")?;
     }
@@ -192,8 +314,7 @@ pub async fn resolve_input(input: &str, work_dir: &Path) -> Result<ResolvedSourc
     let title = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("Transcript")
-        .to_string();
+        .map_or("Transcript".into(), single_line);
     Ok(ResolvedSource {
         mime_type: detect_mime(&path).into(),
         local_audio_path: path,
@@ -285,15 +406,16 @@ fn media_client() -> reqwest::ClientBuilder {
 }
 
 async fn resolve_remote(
-    client: &Client,
     original: &Url,
     work_dir: &Path,
+    check: AddressCheck<'_>,
 ) -> Result<ResolvedSource> {
     let mut url = original.clone();
     let mut redirects = 0;
     let mut response = loop {
         // Check the actual destination at every hop, before sending a request.
         check_url(&url)?;
+        let client = checked_client(&url, check).await?;
         if is_platform(&url) {
             return resolve_with_ytdlp(&url, work_dir).await;
         }
@@ -363,8 +485,8 @@ async fn resolve_remote(
     download.finish(title.to_owned(), &ext).await
 }
 
-fn ytdlp_command(work_dir: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("yt-dlp");
+fn ytdlp_command(work_dir: &Path) -> Command {
+    let mut command = Command::new("yt-dlp");
     command
         .current_dir(work_dir)
         .env_remove("GEMINI_API_KEY")
@@ -400,11 +522,25 @@ fn ytdlp_command(work_dir: &Path) -> tokio::process::Command {
     command
 }
 
+fn remote_title(title: &str) -> String {
+    let title = single_line(title);
+    if title.is_empty() || title.contains("://") {
+        "Video Transcript".into()
+    } else {
+        title
+    }
+}
+
+// yt-dlp makes its own connections. Callers check the address of the page,
+// but not the media addresses that the page or an extractor supplies.
 async fn resolve_with_ytdlp(url: &Url, work_dir: &Path) -> Result<ResolvedSource> {
     let metadata = tempfile::tempdir_in(work_dir)?;
-    let mut child = ytdlp_command(metadata.path())
-        .spawn()
-        .context("yt-dlp is required for web pages, X Spaces and video platform URLs")?;
+    let mut tool = Tool(
+        ytdlp_command(metadata.path())
+            .spawn()
+            .context("yt-dlp is required for web pages, X Spaces and video platform URLs")?,
+    );
+    let child = &mut tool.0;
     // Pass the URL via stdin so signed links do not appear in the process list.
     let mut stdin = child.stdin.take().context("Missing yt-dlp stdin")?;
     stdin.write_all(url.as_str().as_bytes()).await?;
@@ -424,7 +560,7 @@ async fn resolve_with_ytdlp(url: &Url, work_dir: &Path) -> Result<ResolvedSource
     let status = child.wait().await?;
     ensure!(
         status.success(),
-        "yt-dlp failed ({status}). Check replay access or download a single recording locally."
+        "yt-dlp failed ({status}). Update yt-dlp (X Spaces need 2026.12.12 or newer), check replay access, or download a single recording locally."
     );
 
     // One JSON object from the very same selection as the streamed bytes.
@@ -438,13 +574,7 @@ async fn resolve_with_ytdlp(url: &Url, work_dir: &Path) -> Result<ResolvedSource
         ext: String,
     }
     let item: Item = serde_json::from_slice(&item).context("Expected one recording from yt-dlp")?;
-    let title = item.title.trim();
-    let title = if title.is_empty() || title.contains("://") {
-        "Video Transcript"
-    } else {
-        title
-    };
-    download.finish(title.to_owned(), &item.ext).await
+    download.finish(remote_title(&item.title), &item.ext).await
 }
 
 // Only open local files with self-contained media demuxers. A renamed HLS,
@@ -478,35 +608,35 @@ fn local_command(tool: &str, path: &Path) -> Result<Command> {
 #[derive(Default)]
 struct Probe {
     duration: Option<f64>,
+    has_audio: bool,
     audio_only: bool,
     matches_extension: Option<bool>,
 }
 
-fn probe_media(input: &Path) -> Result<Probe> {
-    let result = local_command("ffprobe", input)?
-        .args([
-            "-show_entries",
-            "format=duration,format_name:stream=codec_type",
-            "-of",
-            "json",
-        ])
-        .output();
+async fn probe_media(input: &Path) -> Result<Probe> {
+    let result = run_tool(local_command("ffprobe", input)?.args([
+        "-show_entries",
+        "format=duration,format_name:stream=codec_type",
+        "-of",
+        "json",
+    ]))
+    .await;
     let output = match result {
-        Ok(out) if out.status.success() => out,
+        Ok((status, output)) if status.success() => output,
         // Missing/unknown duration must take the segmenting path too.
         Ok(_) => return Ok(Probe::default()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Probe::default()),
         Err(e) => return Err(e).context("Failed to run ffprobe"),
     };
     let probe: serde_json::Value =
-        serde_json::from_slice(&output.stdout).context("Invalid ffprobe response")?;
+        serde_json::from_slice(&output).context("Invalid ffprobe response")?;
     let duration = probe["format"]["duration"]
         .as_str()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|s| s.is_finite() && *s > 0.0);
-    let audio_only = probe["streams"].as_array().is_some_and(|streams| {
-        !streams.is_empty() && streams.iter().all(|s| s["codec_type"] == "audio")
-    });
+    let streams = probe["streams"].as_array().map_or(&[][..], Vec::as_slice);
+    let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
+    let audio_only = has_audio && streams.iter().all(|s| s["codec_type"] == "audio");
     // A server's Content-Type or a local filename can disagree with the
     // container. ffprobe reports all aliases for the detected demuxer.
     let ext = extension(input);
@@ -520,6 +650,7 @@ fn probe_media(input: &Path) -> Result<Probe> {
         .map(|formats| formats.split(',').any(|name| name == expected));
     Ok(Probe {
         duration,
+        has_audio,
         audio_only,
         matches_extension,
     })
@@ -548,9 +679,9 @@ fn chunk_output(command: &mut Command, duration: Option<f64>) {
     command.arg("chunk_%06d.mp3");
 }
 
-pub fn prepare_chunks(input: &Path, work_dir: &Path) -> Result<Vec<(PathBuf, String)>> {
+pub async fn prepare_chunks(input: &Path, work_dir: &Path) -> Result<Vec<(PathBuf, String)>> {
     check_local(input)?;
-    let probe = probe_media(input)?;
+    let probe = probe_media(input).await?;
     let short = probe.duration.is_some_and(|s| s <= CHUNK_SECS as f64);
     let mime = detect_mime(input);
     if short
@@ -581,7 +712,7 @@ pub fn prepare_chunks(input: &Path, work_dir: &Path) -> Result<Vec<(PathBuf, Str
         "48k",
     ]);
     chunk_output(&mut command, probe.duration);
-    let status = command.status()
+    let (status, _) = run_tool(&mut command).await
         .context("ffmpeg is required for video, unknown formats, long recordings or unavailable ffprobe duration")?;
     ensure!(
         status.success(),
@@ -605,8 +736,10 @@ pub fn prepare_chunks(input: &Path, work_dir: &Path) -> Result<Vec<(PathBuf, Str
     Ok(chunks)
 }
 
-pub fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
-    encode_mp3(source_path, dest_path, true)?.persist(dest_path)?;
+pub async fn export_audio_mp3(source_path: &Path, dest_path: &Path) -> Result<()> {
+    encode_mp3(source_path, dest_path, true)
+        .await?
+        .persist(dest_path)?;
     Ok(())
 }
 
@@ -614,14 +747,16 @@ pub(crate) struct PreparedMp3 {
     temp: TempPath,
     dest: PathBuf,
     automatic: bool,
+    overwrite: bool,
 }
 
 impl PreparedMp3 {
-    pub(crate) fn new(
+    pub(crate) async fn new(
         source: &Path,
         requested: &Path,
         name: &str,
         allow_copy: bool,
+        overwrite: bool,
     ) -> Result<Self> {
         let automatic = requested.as_os_str().is_empty() || requested.is_dir();
         let dest = if automatic {
@@ -629,11 +764,12 @@ impl PreparedMp3 {
         } else {
             requested.to_owned()
         };
-        let temp = encode_mp3(source, &dest, allow_copy)?;
+        let temp = encode_mp3(source, &dest, allow_copy).await?;
         Ok(Self {
             temp,
             dest,
             automatic,
+            overwrite,
         })
     }
 
@@ -642,10 +778,15 @@ impl PreparedMp3 {
             mut temp,
             dest,
             automatic,
+            overwrite,
         } = self;
         if !automatic {
-            temp.persist(&dest)
-                .with_context(|| format!("Failed to save MP3 to {}", dest.display()))?;
+            if overwrite {
+                temp.persist(&dest)
+            } else {
+                temp.persist_noclobber(&dest)
+            }
+            .with_context(|| format!("Failed to save MP3 to {}", dest.display()))?;
             return Ok(dest);
         }
         let stem = dest
@@ -673,7 +814,7 @@ impl PreparedMp3 {
     }
 }
 
-fn encode_mp3(source_path: &Path, dest_path: &Path, allow_copy: bool) -> Result<TempPath> {
+async fn encode_mp3(source_path: &Path, dest_path: &Path, allow_copy: bool) -> Result<TempPath> {
     check_local(source_path)?;
     let source = source_path.canonicalize()?;
     ensure!(
@@ -688,15 +829,24 @@ fn encode_mp3(source_path: &Path, dest_path: &Path, allow_copy: bool) -> Result<
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
     // A unique sibling avoids clobbering another user's .part file on failure.
-    let temp_path = NamedTempFile::new_in(parent)?.into_temp_path();
+    let (file, temp_path) = NamedTempFile::new_in(parent)?.into_parts();
     if allow_copy
         && extension(source_path) == "mp3"
-        && probe_media(source_path)?.matches_extension != Some(false)
+        && probe_media(source_path).await?.matches_extension != Some(false)
     {
-        std::fs::copy(source_path, &temp_path)
+        // Write through the open file, so a cancelled copy cannot recreate its path.
+        let source = tokio::fs::File::open(source_path).await?;
+        file.set_permissions(source.metadata().await?.permissions())?;
+        let mut file = tokio::fs::File::from_std(file);
+        let mut source = tokio::io::BufReader::with_capacity(1024 * 1024, source);
+        tokio::io::copy_buf(&mut source, &mut file)
+            .await
             .with_context(|| format!("Failed to copy MP3 audio to {}", dest_path.display()))?;
+        file.flush().await?;
     } else {
-        let status = local_command("ffmpeg", source_path)?
+        drop(file);
+        let mut command = local_command("ffmpeg", source_path)?;
+        command
             .args([
                 "-map",
                 "0:a:0",
@@ -712,8 +862,9 @@ fn encode_mp3(source_path: &Path, dest_path: &Path, allow_copy: bool) -> Result<
                 "-f",
                 "mp3",
             ])
-            .arg(temp_path.canonicalize()?)
-            .status()
+            .arg(temp_path.canonicalize()?);
+        let (status, _) = run_tool(&mut command)
+            .await
             .context("ffmpeg is required to export --save-audio as MP3")?;
         ensure!(
             status.success(),
@@ -726,6 +877,7 @@ fn encode_mp3(source_path: &Path, dest_path: &Path, allow_copy: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn only_platform_hosts_and_their_subdomains_use_extractors() {
@@ -773,6 +925,99 @@ mod tests {
             assert!(error.to_string().contains(guidance));
             assert!(!format!("{error:#}").contains("private-fragment"));
         }
+    }
+
+    #[test]
+    fn remote_titles_are_one_clean_line() {
+        assert_eq!(remote_title(" A\u{1b}]0;x\u{7}\nB <img> "), "A]0;x B <img>");
+        for title in ["\u{1b}\n", "https://example.org/a"] {
+            assert_eq!(remote_title(title), "Video Transcript");
+        }
+    }
+
+    #[tokio::test]
+    async fn private_and_local_addresses_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let public_only = |address: SocketAddr| is_public(address.ip());
+        for host in [
+            "127.0.0.1",
+            "[::1]",
+            "[::ffff:10.0.0.1]",
+            "169.254.169.254",
+            "2130706433",
+            "localhost",
+            "localhost.",
+            "media.localhost",
+            "0.0.0.0",
+            "100.64.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "224.0.0.1",
+            "[::]",
+            "[fd00::1]",
+            "[fe80::1]",
+            "[ff02::1]",
+            "[64:ff9b::a00:1]",
+            "[2002:a00:1::]",
+        ] {
+            let url = Url::parse(&format!("http://{host}/a.mp3")).unwrap();
+            let error = resolve_remote(&url, dir.path(), Some(&public_only))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("AURASCRIBE_ALLOW_PRIVATE_HOSTS"), "{error}");
+        }
+        for ip in [
+            "1.1.1.1",
+            "100.128.0.1",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_redirect_is_checked_before_connecting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for reply in [
+                "302 Found\r\nLocation: http://127.0.0.1:1/a.mp3\r\nContent-Length: 0",
+                "302 Found\r\nLocation: /b.mp3\r\nContent-Length: 0",
+                "200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 3",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                let body = if reply.starts_with("200") { "abc" } else { "" };
+                let reply = format!("HTTP/1.1 {reply}\r\nConnection: close\r\n\r\n{body}");
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        // Allow only the fixture server on loopback.
+        let check = |address: SocketAddr| address.port() == port || is_public(address.ip());
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/a.mp3")).unwrap();
+        let error = resolve_remote(&url, dir.path(), Some(&check))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("127.0.0.1 is a private"), "{error}");
+        let source = resolve_remote(&url, dir.path(), Some(&check))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(source.local_audio_path).unwrap(), b"abc");
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_folders_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_temp_dir().unwrap();
+        let mode = dir.path().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
@@ -850,16 +1095,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rejects_disguised_playlists_and_limits_both_local_tools() {
+    #[tokio::test]
+    async fn rejects_disguised_playlists_and_limits_both_local_tools() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recording.mp3");
         std::fs::write(&path, "ffconcat version 1.0\nfile 'other.wav'").unwrap();
-        assert!(prepare_chunks(&path, dir.path()).is_err());
-        assert!(export_audio_mp3(&path, &dir.path().join("out.mp3")).is_err());
+        assert!(prepare_chunks(&path, dir.path()).await.is_err());
+        assert!(export_audio_mp3(&path, &dir.path().join("out.mp3"))
+            .await
+            .is_err());
         for tool in ["ffprobe", "ffmpeg"] {
             let cmd = local_command(tool, &path).unwrap();
-            let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+            let args: Vec<_> = cmd
+                .as_std()
+                .get_args()
+                .map(|s| s.to_str().unwrap())
+                .collect();
             let input = args.iter().position(|&s| s == "-i").unwrap();
             for pair in [
                 ["-protocol_whitelist", "file"],
@@ -873,8 +1124,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn real_media_normalizes_unknown_and_large_files_and_splits_long_small_audio() {
+    #[tokio::test]
+    async fn real_media_normalizes_unknown_and_large_files_and_splits_long_small_audio() {
         if ["ffmpeg", "ffprobe"]
             .iter()
             .any(|tool| Command::new(tool).arg("-version").output().is_err())
@@ -906,53 +1157,53 @@ mod tests {
         };
         let short = wav("short.wav", 8000, 840);
         assert_eq!(
-            prepare_chunks(&short, dir.path()).unwrap(),
+            prepare_chunks(&short, dir.path()).await.unwrap(),
             [(short, "audio/wav".into())]
         );
         let long = wav("long.wav", 8000, 841);
         assert!(long.metadata().unwrap().len() < MAX_INLINE_BYTES);
-        let parts = prepare_chunks(&long, dir.path()).unwrap();
+        let parts = prepare_chunks(&long, dir.path()).await.unwrap();
         assert_eq!(parts.len(), 2);
-        assert!((probe_media(&parts[0].0).unwrap().duration.unwrap() - 840.0).abs() < 0.1);
+        assert!((probe_media(&parts[0].0).await.unwrap().duration.unwrap() - 840.0).abs() < 0.1);
         let large = wav("large.wav", 16000, 840);
         assert!(large.metadata().unwrap().len() > MAX_INLINE_BYTES);
         for path in [large, wav("unknown", 8000, 1)] {
-            let parts = prepare_chunks(&path, dir.path()).unwrap();
+            let parts = prepare_chunks(&path, dir.path()).await.unwrap();
             assert_eq!(parts.len(), 1);
             assert_ne!(parts[0].0, path);
             assert_eq!(parts[0].1, "audio/mp3");
         }
     }
 
-    #[test]
-    fn refuses_to_overwrite_input_file_with_save_audio() {
+    #[tokio::test]
+    async fn refuses_to_overwrite_input_file_with_save_audio() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("orig.mp3");
         let original = b"fake mp3 bytes that must survive".to_vec();
         std::fs::write(&src, &original).unwrap();
 
         // Same path directly.
-        let err = export_audio_mp3(&src, &src);
+        let err = export_audio_mp3(&src, &src).await;
         assert!(err.is_err(), "expected refusal when dest is the input file");
         assert!(err.unwrap_err().to_string().contains("--save-audio"));
         assert_eq!(std::fs::read(&src).unwrap(), original);
 
         // Same file reached through a non-canonical path.
         let alias = dir.path().join("./orig.mp3");
-        let err = export_audio_mp3(&src, &alias);
+        let err = export_audio_mp3(&src, &alias).await;
         assert!(err.is_err(), "expected refusal for aliased input path");
         assert_eq!(std::fs::read(&src).unwrap(), original);
     }
 
-    #[test]
-    fn automatic_audio_names_are_reserved_only_at_commit() {
+    #[tokio::test]
+    async fn automatic_audio_names_are_reserved_only_at_commit() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("Song.mp3");
         std::fs::write(&source, b"audio").unwrap();
         let name = "Song Audio.mp3";
-        let prepare = || PreparedMp3::new(&source, dir.path(), name, true).unwrap();
-        let first = prepare();
-        let second = prepare();
+        let prepare = || PreparedMp3::new(&source, dir.path(), name, true, true);
+        let first = prepare().await.unwrap();
+        let second = prepare().await.unwrap();
         let prior = dir.path().join(name);
         std::fs::write(&prior, b"keep").unwrap();
         assert_eq!(
@@ -964,20 +1215,27 @@ mod tests {
             dir.path().join("Song Audio (3).mp3")
         );
         assert_eq!(std::fs::read(&prior).unwrap(), b"keep");
-        PreparedMp3::new(&source, &prior, name, true)
+        assert!(PreparedMp3::new(&source, &prior, name, true, false)
+            .await
+            .unwrap()
+            .persist()
+            .is_err());
+        assert_eq!(std::fs::read(&prior).unwrap(), b"keep");
+        PreparedMp3::new(&source, &prior, name, true, true)
+            .await
             .unwrap()
             .persist()
             .unwrap();
         assert_eq!(std::fs::read(&prior).unwrap(), b"audio");
     }
 
-    #[test]
-    fn save_audio_still_copies_to_a_different_path() {
+    #[tokio::test]
+    async fn save_audio_still_copies_to_a_different_path() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("orig.mp3");
         std::fs::write(&src, b"audio").unwrap();
         let dest = dir.path().join("copy.mp3");
-        export_audio_mp3(&src, &dest).unwrap();
+        export_audio_mp3(&src, &dest).await.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"audio");
     }
 }
