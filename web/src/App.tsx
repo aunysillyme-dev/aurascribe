@@ -398,9 +398,9 @@ export default function App() {
       </div>
     </header>
     <p role="alert" id="file-error">{fileError}</p>
-    {home
-      ? <Home start={start} setPose={setPose} open={next => loadSampleOrOpen(next)} own={opened && !isSample} />
-      : <main className="studio">
+    {home && <Home start={start} setPose={setPose} open={next => loadSampleOrOpen(next)} own={opened && !isSample} />}
+    {/* Answers and searches live in the studio, so an open recording keeps it mounted behind the home page. */}
+    {(!home || opened) && <main className="studio" hidden={home}>
         <aside aria-label="Recording">
           <h1>{file ? isSample ? 'Harbor interview (sample)' : file.name
             : link ? <a href={link.url} target="_blank" rel="noopener noreferrer">{title}</a> : fetching ? 'X Space' : 'No recording yet'}</h1>
