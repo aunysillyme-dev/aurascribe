@@ -96,7 +96,8 @@ export default function App() {
     if (!previewSource) return
     const url = URL.createObjectURL(previewSource)
     const player = audio.current!
-    player.src = url
+    // Encoding leaves a blob address unchanged and keeps it plain text.
+    player.src = encodeURI(url)
     setPlayerError(false)
     if (autoplay.current) player.play().then(() => { autoplay.current = false }, () => {})
     return () => {

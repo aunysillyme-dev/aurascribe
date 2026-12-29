@@ -118,7 +118,7 @@ jobs:
         with:
           subject-path: aurascribe-${{ matrix.target }}.tar.gz
       - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           make_latest: "false"
@@ -163,7 +163,7 @@ jobs:
         with:
           subject-path: aurascribe-*-apple-darwin.tar.gz
       - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           make_latest: "false"
@@ -211,7 +211,7 @@ jobs:
         with:
           subject-path: aurascribe-x86_64-pc-windows-msvc.zip
       - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           make_latest: "false"

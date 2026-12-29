@@ -23,7 +23,8 @@ export function Copy({ label, text, spoken }: { label: string; text: string; spo
 
 export function download(filename: string, blob: Blob) {
   const link = document.createElement('a')
-  link.href = URL.createObjectURL(blob)
+  // Encoding leaves a blob address unchanged and keeps it plain text.
+  link.href = encodeURI(URL.createObjectURL(blob))
   link.download = filename
   document.body.append(link)
   link.click()
