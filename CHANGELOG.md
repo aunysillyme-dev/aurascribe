@@ -7,6 +7,9 @@ All notable changes to AuraScribe are documented in this file.
 ### Fixed
 - In the web app, answers and searches stay when you go back to the home page.
 
+### Removed
+- The web app no longer downloads X Spaces or asks for a GetXAPI key. Choose a recording file instead.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

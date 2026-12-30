@@ -1,6 +1,5 @@
 export type Link =
   | { kind: 'video'; id: string; url: string }
-  | { kind: 'space'; id: string; command: string }
   | { kind: 'command'; site: string; command: string }
   | { kind: 'problem'; message: string }
 
@@ -24,7 +23,7 @@ function videoId(url: URL, host: string) {
   return /^[\w-]{11}$/.test(id) ? id : ''
 }
 
-/** Decides what a pasted link needs: Gemini alone, a Space download, or the command line tool. */
+/** Decides what a pasted link needs: Gemini alone, the command line tool, or a file. */
 export function readLink(text: string): Link {
   const typed = text.trim()
   const unreadable: Link = { kind: 'problem', message: 'Paste a full link, such as https://www.youtube.com/watch?v=…' }
@@ -43,9 +42,8 @@ export function readLink(text: string): Link {
     return id ? { kind: 'video', id, url: `https://www.youtube.com/watch?v=${id}` }
       : { kind: 'problem', message: 'Open one YouTube video and paste its link. Channels and playlists hold many.' }
   }
-  const space = /^\/i\/spaces\/(\w+)/.exec(url.pathname)?.[1]
-  if (space && (within(host, 'x.com') || within(host, 'twitter.com'))) {
-    return { kind: 'space', id: space, command: shellCommand(`https://x.com/i/spaces/${space}`) }
+  if (/^\/i\/spaces\//.test(url.pathname) && (within(host, 'x.com') || within(host, 'twitter.com'))) {
+    return { kind: 'problem', message: 'For a recorded X Space, use Choose a file with a recording you have permission to use.' }
   }
   const site = sites.find(([domain]) => within(host, domain))?.[1] ?? 'This site'
   return { kind: 'command', site, command: shellCommand(url.href) }

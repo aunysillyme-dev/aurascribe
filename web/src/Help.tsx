@@ -3,7 +3,6 @@ import { Copy } from './Actions'
 import { faqs } from './faq'
 
 const sources = {
-  'X Spaces': 'https://x.com/i/spaces/SPACE_ID',
   YouTube: 'https://www.youtube.com/watch?v=VIDEO_ID',
   Loom: 'https://www.loom.com/share/VIDEO_ID',
   Vimeo: 'https://vimeo.com/VIDEO_ID',
@@ -30,7 +29,7 @@ export function Help() {
   return <footer>
     <section id="cli" aria-labelledby="cli-title">
       <h2 id="cli-title">Working from a link, or an agent?</h2>
-      <p>The command line takes X Spaces, YouTube, Loom, Vimeo and podcast feeds. The MCP server gives the same tools to Claude Code, Codex, Antigravity and Hermes.</p>
+      <p>The command line takes YouTube, Loom, Vimeo and podcast feeds. The MCP server gives the same tools to Claude Code, Codex, Antigravity and Hermes.</p>
       <details>
         <summary>Install the command line tool</summary>
         <p>Use the standalone binary, or npx with Node.js 18 or newer. You also need FFmpeg and yt-dlp, and <code>GEMINI_API_KEY</code> set in your terminal.</p>

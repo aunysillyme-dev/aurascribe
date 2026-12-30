@@ -1,31 +1,30 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react'
 import { Icon } from './Icon'
 
-export type KeyName = 'gemini' | 'getxapi'
-const slot = (name: KeyName) => `aurascribe.${name}`
+const slot = 'aurascribe.gemini'
 
-export function readKey(name: KeyName = 'gemini') {
+export function readKey() {
   try {
-    return sessionStorage.getItem(slot(name)) || localStorage.getItem(slot(name)) || ''
+    return sessionStorage.getItem(slot) || localStorage.getItem(slot) || ''
   } catch {
     return ''
   }
 }
 
-export function saveKey(value: string, remember = false, name: KeyName = 'gemini') {
+export function saveKey(value: string, remember = false) {
   try {
-    sessionStorage.removeItem(slot(name))
-    localStorage.removeItem(slot(name))
-    if (value.trim()) (remember ? localStorage : sessionStorage).setItem(slot(name), value.trim())
+    sessionStorage.removeItem(slot)
+    localStorage.removeItem(slot)
+    if (value.trim()) (remember ? localStorage : sessionStorage).setItem(slot, value.trim())
   } finally {
     // Storage events only notify other tabs.
     window.dispatchEvent(new Event('keychange'))
   }
 }
 
-function storageLabel(name: KeyName) {
-  if (!readKey(name)) return ''
-  return sessionStorage.getItem(slot(name)) ? 'This tab' : 'This browser'
+function storageLabel() {
+  if (!readKey()) return ''
+  return sessionStorage.getItem(slot) ? 'This tab' : 'This browser'
 }
 
 function subscribe(callback: () => void) {
@@ -37,60 +36,51 @@ function subscribe(callback: () => void) {
   }
 }
 
-export function useKeyLabel(name: KeyName = 'gemini') {
-  const label = () => storageLabel(name)
-  return useSyncExternalStore(subscribe, label, () => '')
+export function useKeyLabel() {
+  return useSyncExternalStore(subscribe, storageLabel, () => '')
 }
 
-function KeyForm({ name, id, title, service, first, done, children }: {
-  name: KeyName
-  id: string
-  title: string
-  service: string
-  first?: boolean
-  done: () => void
-  children: ReactNode
-}) {
+function KeyForm({ done, children }: { done: () => void; children: ReactNode }) {
   const input = useRef<HTMLInputElement>(null)
-  const label = useKeyLabel(name)
+  const label = useKeyLabel()
   const [error, setError] = useState('')
 
   useEffect(() => {
     // React's autoFocus runs at mount, when a closed dialog cannot receive focus.
-    if (first) input.current!.autofocus = true
-  }, [first])
+    input.current!.autofocus = true
+  }, [])
 
   function update(value: string, remember = false) {
     try {
-      saveKey(value, remember, name)
+      saveKey(value, remember)
       done()
     } catch {
       setError('Storage is blocked. Check this site’s browser storage settings and try again.')
     }
   }
 
-  return <section aria-labelledby={`${id}-title`}>
-    <h3 id={`${id}-title`}>{title}{label && <small>Saved: {label.toLowerCase()}</small>}</h3>
+  return <section aria-labelledby="api-key-title">
+    <h3 id="api-key-title">Gemini{label && <small>Saved: {label.toLowerCase()}</small>}</h3>
     {children}
-    <form aria-labelledby={`${id}-title`} method="dialog" onReset={() => setError('')} onSubmit={event => {
+    <form aria-labelledby="api-key-title" method="dialog" onReset={() => setError('')} onSubmit={event => {
       event.preventDefault()
       const field = input.current!
-      const value = field.value.trim() || readKey(name)
+      const value = field.value.trim() || readKey()
       if (!value) {
-        setError(`Enter a ${service} key.`)
+        setError('Enter a Gemini key.')
         field.focus()
         return
       }
       update(value, event.currentTarget.remember.checked)
     }}>
-      <label htmlFor={id}>{label ? `Replacement ${service} key` : `${service} key`}</label>
+      <label htmlFor="api-key">{label ? 'Replacement Gemini key' : 'Gemini key'}</label>
       <input type="password" autoComplete="off" spellCheck={false}
-        ref={input} id={id} aria-describedby={`${id}-error`} onChange={() => setError('')} />
+        ref={input} id="api-key" aria-describedby="api-key-error" onChange={() => setError('')} />
       <div className="check">
-        <input type="checkbox" id={`${id}-remember`} name="remember" key={label} defaultChecked={label === 'This browser'} />
-        <label htmlFor={`${id}-remember`}>Remember on this browser</label>
+        <input type="checkbox" id="api-key-remember" name="remember" key={label} defaultChecked={label === 'This browser'} />
+        <label htmlFor="api-key-remember">Remember on this browser</label>
       </div>
-      <p role="alert" id={`${id}-error`}>{error}</p>
+      <p role="alert" id="api-key-error">{error}</p>
       <div className="actions">
         <button type="submit" className="primary">Save key</button>
         {label && <button type="button" className="plain" onClick={() => update('')}>Clear key</button>}
@@ -113,7 +103,7 @@ export function KeySettings({ dialog, cancel }: {
   dialog: RefObject<HTMLDialogElement | null>
   cancel: () => void
 }) {
-  const saved = [useKeyLabel('gemini') && 'Gemini', useKeyLabel('getxapi') && 'X Spaces'].filter(Boolean).join(' and ')
+  const saved = !!useKeyLabel()
 
   function clearFields() {
     // A background tab can defer the native close event until the next frame.
@@ -131,18 +121,18 @@ export function KeySettings({ dialog, cancel }: {
   }
 
   return <>
-    <button type="button" className="plain" aria-label={saved ? `API key, saved: ${saved}` : 'API key'}
-      title={saved ? `Saved: ${saved}` : 'Add an API key'} data-saved={!!saved} onClick={() => dialog.current?.showModal()}>
+    <button type="button" className="plain" aria-label={saved ? 'API key, saved' : 'API key'}
+      title={saved ? 'Gemini key saved' : 'Add an API key'} data-saved={saved} onClick={() => dialog.current?.showModal()}>
       <Icon name="key" />
       <span>API key</span>
     </button>
     <dialog ref={dialog} aria-labelledby="key-title" className="keys" onCancel={clearFields}
       onClose={event => { if (!event.currentTarget.open) clearFields() }}>
       <div className="dialog-head">
-        <h2 id="key-title">Your API keys</h2>
+        <h2 id="key-title">Your API key</h2>
         <button type="button" className="plain" onClick={close}><Icon name="close" />Close</button>
       </div>
-      <KeyForm name="gemini" id="api-key" title="Gemini" service="Gemini" first done={done}>
+      <KeyForm done={done}>
         <p>Transcripts, lyrics and answers. Get a key from <a href="https://aistudio.google.com/apikey" {...outside}>Google AI Studio</a>.
           Your browser sends it straight to Google.</p>
         <Costs rows={[
@@ -157,17 +147,7 @@ export function KeySettings({ dialog, cancel }: {
             On the free tier, Google may use what you send to improve its products.</p>
         </Costs>
       </KeyForm>
-      <KeyForm name="getxapi" id="spaces-key" title="X Spaces (optional)" service="GetXAPI" done={done}>
-        <p>Downloads recorded Spaces. Get a key from <a href="https://www.getxapi.com" {...outside}>GetXAPI</a>, an independent service
-          that is not part of X. The key and audio pass through this site’s server, which does not store them.</p>
-        <Costs rows={[
-          ['Download one Space, any length', '$0.05'],
-          ['Then transcribe it, per hour, with your Gemini key', 'about $0.20'],
-        ]}>
-          <p>Checked in December 2026. GetXAPI gives new accounts $0.10 in free credits. See <a href="https://www.getxapi.com/pricing" {...outside}>GetXAPI’s prices</a>.</p>
-        </Costs>
-      </KeyForm>
-      <p>Keys stay in this tab unless you choose to remember them on this browser. Scripts on this site can read them.</p>
+      <p>Your key stays in this tab unless you choose to remember it on this browser. Scripts on this site can read it.</p>
     </dialog>
   </>
 }

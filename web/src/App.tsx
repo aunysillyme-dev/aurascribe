@@ -5,10 +5,9 @@ import { Help } from './Help'
 import { Home } from './Home'
 import { Icon, Logo, type IconName } from './Icon'
 import { Player } from './Player'
-import { KeySettings, readKey } from './KeySettings'
+import { KeySettings } from './KeySettings'
 import { LinkBox } from './LinkBox'
 import { readLink } from './links'
-import { fetchSpace } from './spaces'
 import { LyricsResult } from './Lyrics'
 import { Questions, type Answer } from './Questions'
 import { Roster } from './Roster'
@@ -45,7 +44,6 @@ export default function App() {
   const [mode, setMode] = useState<Mode>('Speech')
   const [file, setFile] = useState<File>()
   const [link, setLink] = useState<VideoLink & { id: string }>()
-  const [fetching, setFetching] = useState(false)
   const [fileError, setFileError] = useState('')
   const [dragging, setDragging] = useState(false)
   const [preview, setPreview] = useState<Blob>()
@@ -177,30 +175,6 @@ export default function App() {
     setFile(undefined)
     setLink({ id, url, offsetSeconds: 0 })
     openStudio('Speech')
-  }
-
-  function addSpacesKey() {
-    dialog.current?.showModal()
-    document.getElementById('spaces-key')?.focus()
-  }
-
-  function chooseSpace(id: string) {
-    if (busy) return
-    const spacesKey = readKey('getxapi')
-    if (!spacesKey) return addSpacesKey()
-    clearRecording()
-    setFile(undefined)
-    openStudio('Speech')
-    setFetching(true)
-    run('Space download', async (_, signal, report) => {
-      try {
-        const audioFile = await fetchSpace(spacesKey, id, signal, report)
-        signal.throwIfAborted()
-        setFile(audioFile)
-      } finally {
-        setFetching(false)
-      }
-    }, true)
   }
 
   function changeMode(next: Mode) {
@@ -368,7 +342,7 @@ export default function App() {
   const start = <div className="cta">
     <button type="button" className="primary" onClick={() => loadSample(mode, true)}><Icon name="play" />Play the sample</button>
     {picker('Choose a file')}
-    <LinkBox open={chooseVideo} openSpace={chooseSpace} addKey={addSpacesKey} busy={busy} />
+    <LinkBox open={chooseVideo} busy={busy} />
   </div>
 
   const privacy = <p className="note privacy">{link ? 'Your browser sends this link, the names and your questions straight to Google Gemini, which opens the video itself. It must be public. Results last until you replace it or reload.' : 'Your file stays on this device until you run a task. Then your browser sends the audio, names and transcript it needs straight to Google Gemini. Results last until you replace the file or reload.'}</p>
@@ -403,7 +377,7 @@ export default function App() {
     {(!home || opened) && <main className="studio" hidden={home}>
         <aside aria-label="Recording">
           <h1>{file ? isSample ? 'Harbor interview (sample)' : file.name
-            : link ? <a href={link.url} target="_blank" rel="noopener noreferrer">{title}</a> : fetching ? 'X Space' : 'No recording yet'}</h1>
+            : link ? <a href={link.url} target="_blank" rel="noopener noreferrer">{title}</a> : 'No recording yet'}</h1>
           {names.length > 0 && <Roster names={names} rename={rename} busy={busy} />}
           {opened && <div className="tools">
             {picker(isSample ? 'Use my own file' : 'Replace file')}
@@ -419,11 +393,10 @@ export default function App() {
           </div>}
           <p role="alert">{error}</p>
           <section hidden={mode !== 'Speech'} aria-labelledby="speech-title">
-            <h2 id="speech-title" tabIndex={-1}>{transcript ? 'Transcript' : opened ? 'Who said what?' : fetching ? 'Getting the Space.' : 'Start with a recording.'}</h2>
+            <h2 id="speech-title" tabIndex={-1}>{transcript ? 'Transcript' : opened ? 'Who said what?' : 'Start with a recording.'}</h2>
             {speech?.chunks.map((chunk, index) => chunk.warning &&
               <p key={index} className="error">Part {index + 1}: {chunk.warning}</p>)}
-            {!opened && (fetching ? <p>An hour of audio usually takes a few minutes. Keep this tab open.</p>
-              : <><p>Drop in audio or video, or hear how it works first.</p>{start}</>)}
+            {!opened && <><p>Drop in audio or video, or hear how it works first.</p>{start}</>}
             {transcript && <SpeechResult key={revision} transcript={transcript} turns={turns} words={words} audio={audio}
               selected={selected} rename={rename} seek={seek} busy={busy} mp3={link ? undefined : () => mp3()}
               timestamps={timestamps} setTimestamps={setTimestamps} only={only} setOnly={setOnly} />}
@@ -431,7 +404,7 @@ export default function App() {
               ? <details className="again"><summary>Transcribe again</summary>
                 <SpeechSettings key={recording} busy={busy} transcribe={transcribe} /></details>
               : <SpeechSettings key={recording} busy={busy} transcribe={transcribe} />)}
-            {!isSample && !transcript && !fetching && privacy}
+            {!isSample && !transcript && privacy}
           </section>
           <section hidden={mode !== 'Lyrics'} aria-labelledby="lyrics-title">
             <h2 id="lyrics-title" tabIndex={-1}>{song ? 'Timed lines' : 'Lyrics, timed to the song.'}</h2>

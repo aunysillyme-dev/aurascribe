@@ -30,7 +30,7 @@ export function Home({ start, setPose, open, own }: {
   return <main className="home" ref={root}>
     <section className="hero" data-pose="home">
       <h1>Know who said what.</h1>
-      <p>Drop in audio or video, or paste a YouTube or X Space link. Get a named transcript you can search, question and export.</p>
+      <p>Drop in audio or video, such as a call, podcast or recorded X Space, or paste a YouTube link. Get a named transcript you can search, question and export.</p>
       {start}
       <small>Runs in your browser with your own Gemini key. The sample needs no key.</small>
     </section>

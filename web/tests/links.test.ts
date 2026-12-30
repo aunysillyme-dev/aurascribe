@@ -20,9 +20,8 @@ it.each([
   expect(readLink(text)).toEqual({ kind: 'command', site, command: `npx aurascribe transcribe "${url}"` })
 })
 
-it.each(['https://x.com/i/spaces/1OwxWwQOPlNxQ?s=20', 'mobile.twitter.com/i/spaces/1OwxWwQOPlNxQ/peek'])('opens %s as a Space', text => {
-  expect(readLink(text)).toEqual({ kind: 'space', id: '1OwxWwQOPlNxQ',
-    command: 'npx aurascribe transcribe "https://x.com/i/spaces/1OwxWwQOPlNxQ"' })
+it.each(['https://x.com/i/spaces/1OwxWwQOPlNxQ?s=20', 'mobile.twitter.com/i/spaces/1OwxWwQOPlNxQ/peek'])('asks for the recording of %s', text => {
+  expect(readLink(text)).toMatchObject({ kind: 'problem', message: expect.stringContaining('Choose a file') })
 })
 
 it('keeps shell code out of the command', () => {
