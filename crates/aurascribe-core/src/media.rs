@@ -65,6 +65,7 @@ pub struct ResolvedSource {
     pub title: String,
     pub candidate_speakers: Vec<String>,
     pub mime_type: String,
+    pub speaker_timeline: Option<crate::spaces::SpeakerTimeline>,
 }
 
 fn extension(path: &Path) -> String {
@@ -320,6 +321,7 @@ pub async fn resolve_input(input: &str, work_dir: &Path) -> Result<ResolvedSourc
         local_audio_path: path,
         title,
         candidate_speakers: Vec::new(),
+        speaker_timeline: None,
     })
 }
 
@@ -373,6 +375,7 @@ impl Download {
             local_audio_path: path,
             title,
             candidate_speakers: Vec::new(),
+            speaker_timeline: None,
         })
     }
 }
@@ -416,6 +419,19 @@ async fn resolve_remote(
         // Check the actual destination at every hop, before sending a request.
         check_url(&url)?;
         let client = checked_client(&url, check).await?;
+        if let Some(space_id) = crate::spaces::extract_space_id(&url) {
+            if let Ok(space) =
+                crate::spaces::resolve_x_space(&space_id, work_dir, MAX_DOWNLOAD_BYTES).await
+            {
+                return Ok(ResolvedSource {
+                    mime_type: detect_mime(&space.local_audio_path).into(),
+                    local_audio_path: space.local_audio_path,
+                    title: space.title,
+                    candidate_speakers: space.candidate_speakers,
+                    speaker_timeline: Some(space.timeline),
+                });
+            }
+        }
         if is_platform(&url) {
             return resolve_with_ytdlp(&url, work_dir).await;
         }

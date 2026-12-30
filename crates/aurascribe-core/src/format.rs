@@ -201,6 +201,7 @@ pub struct NamedTranscriptMeta<'a> {
     pub high_confidence: usize,
     pub medium_confidence: usize,
     pub unconfirmed: usize,
+    pub attribution_note: Option<&'a str>,
 }
 
 pub fn sanitize_filename_title(title: &str) -> String {
@@ -315,7 +316,13 @@ pub fn render_named_transcript(
         header_field(meta.title)
     ));
     out.push_str(&format!("- **Source:** {}\n", header_field(meta.source)));
-    if !meta.candidate_speakers.is_empty() {
+    if let Some(note) = meta.attribution_note {
+        out.push_str(&format!(
+            "- **Transcription:** `{}` | **Speaker attribution:** {}\n",
+            meta.model,
+            header_field(note)
+        ));
+    } else if !meta.candidate_speakers.is_empty() {
         out.push_str(&format!(
             "- **Speakers / Roster:** {}\n",
             header_field(&meta.candidate_speakers.join(", "))
@@ -327,7 +334,13 @@ pub fn render_named_transcript(
             "- **Segments:** {seg_count} x 14-minute segments\n"
         ));
     }
-    if !meta.candidate_speakers.is_empty() {
+    if let Some(note) = meta.attribution_note {
+        out.push_str(&format!(
+            "- **Transcription:** `{}` | **Speaker attribution:** {}\n",
+            meta.model,
+            header_field(note)
+        ));
+    } else if !meta.candidate_speakers.is_empty() {
         out.push_str(&format!(
             "- **Transcription:** `{}` | **Speaker attribution:** Transcript-based matching against {} candidate speakers\n",
             meta.model,
@@ -411,6 +424,7 @@ mod tests {
             high_confidence: f["high_confidence"].as_u64().unwrap() as usize,
             medium_confidence: f["medium_confidence"].as_u64().unwrap() as usize,
             unconfirmed: f["unconfirmed"].as_u64().unwrap() as usize,
+            attribution_note: None,
         };
         for ext in ["md", "txt", "json", "srt", "vtt"] {
             let actual = render_named_transcript(
@@ -438,6 +452,7 @@ mod tests {
             high_confidence: 0,
             medium_confidence: 0,
             unconfirmed: 0,
+            attribution_note: None,
         };
         let named = render_named_transcript(&meta, &[], OutputFormat::Markdown, false).unwrap();
         assert!(named.starts_with("# Clip\\[31m &lt;img src=x> Q&amp;A - Named Transcript\n\n"));
@@ -595,6 +610,7 @@ mod tests {
             high_confidence: 1,
             medium_confidence: 0,
             unconfirmed: 0,
+            attribution_note: None,
         };
         let md =
             render_named_transcript(&meta, &parts[0].turns, OutputFormat::Markdown, false).unwrap();

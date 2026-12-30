@@ -4,4 +4,5 @@ pub mod index;
 pub mod lyrics;
 pub mod media;
 pub mod pipeline;
+pub mod spaces;
 mod subrip;

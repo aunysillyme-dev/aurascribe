@@ -140,6 +140,7 @@ pub async fn run_transcription_pipeline_with_progress(
         title,
         audio,
         candidate_speakers,
+        speaker_timeline: resolved.speaker_timeline,
         index,
         warnings,
     };
@@ -156,6 +157,7 @@ struct Recording {
     title: String,
     audio: Option<PreparedMp3>,
     candidate_speakers: Vec<String>,
+    speaker_timeline: Option<crate::spaces::SpeakerTimeline>,
     index: Option<TranscriptIndex>,
     warnings: Vec<String>,
 }
@@ -170,6 +172,7 @@ async fn finish_transcript(
         title,
         audio,
         candidate_speakers,
+        speaker_timeline,
         index,
         mut warnings,
     } = recording;
@@ -185,27 +188,31 @@ async fn finish_transcript(
     let mut medium_confidence = 0usize;
     let mut unconfirmed = 0usize;
 
-    let texts: Vec<String> = results
-        .iter()
-        .map(|result| {
-            result
-                .as_ref()
-                .map_or(String::new(), |(text, _)| text.clone())
-        })
-        .collect();
-    let speaker_maps = stream::iter(texts)
-        .map(|text| {
-            let (names, title) = (&candidate_speakers, &title);
-            async move {
-                let detected = detected_speakers(&parse_raw_turns(&text));
-                client
-                    .attribute_speakers(&text, &detected, names, title)
-                    .await
-            }
-        })
-        .buffered(cfg.concurrency)
-        .collect::<Vec<_>>()
-        .await;
+    let speaker_maps: Vec<Result<HashMap<String, String>>> = if speaker_timeline.is_some() {
+        (0..total_chunks).map(|_| Ok(HashMap::new())).collect()
+    } else {
+        let texts: Vec<String> = results
+            .iter()
+            .map(|result| {
+                result
+                    .as_ref()
+                    .map_or(String::new(), |(text, _)| text.clone())
+            })
+            .collect();
+        stream::iter(texts)
+            .map(|text| {
+                let (names, title) = (&candidate_speakers, &title);
+                async move {
+                    let detected = detected_speakers(&parse_raw_turns(&text));
+                    client
+                        .attribute_speakers(&text, &detected, names, title)
+                        .await
+                }
+            })
+            .buffered(cfg.concurrency)
+            .collect::<Vec<_>>()
+            .await
+    };
 
     for (idx, (result, speaker_map)) in results.into_iter().zip(speaker_maps).enumerate() {
         let (raw_text, used_model) = match result {
@@ -240,39 +247,45 @@ async fn finish_transcript(
             }
         }
         raw_turns_count += turns.len();
-        let detected = detected_speakers(&turns);
-        let spk_map = speaker_map.unwrap_or_else(|err| {
-            warnings.push(format!(
-                "Speaker attribution failed for part {}: {err:#}",
-                idx + 1
-            ));
-            HashMap::new()
-        });
-
         let mut ordered_map = Vec::new();
-        let mut names = HashMap::new();
-        for label in &detected {
-            let (name, confidence) = resolve_speaker(
-                label,
-                spk_map.get(label).map(String::as_str),
-                &candidate_speakers,
-                (total_chunks > 1).then_some(idx + 1),
-            );
-            if !candidate_speakers.is_empty() {
-                match confidence {
-                    Confidence::Confirmed => high_confidence += 1,
-                    Confidence::Likely => medium_confidence += 1,
-                    Confidence::Unconfirmed => unconfirmed += 1,
-                }
-                ordered_map.push((speaker_name(label), name.clone()));
-            }
-            names.insert(label.as_str(), name);
-        }
+        if let Some(ref timeline) = speaker_timeline {
+            let (conf, uns) = timeline.assign_part_turns(&mut turns);
+            high_confidence += conf;
+            unconfirmed += uns;
+        } else {
+            let detected = detected_speakers(&turns);
+            let spk_map = speaker_map.unwrap_or_else(|err| {
+                warnings.push(format!(
+                    "Speaker attribution failed for part {}: {err:#}",
+                    idx + 1
+                ));
+                HashMap::new()
+            });
 
-        // Keep raw timed spans for captions. Group prose within each part
-        // before merging confirmed speakers across adjacent parts.
-        for turn in &mut turns {
-            turn.speaker = names[turn.speaker.as_str()].clone();
+            let mut names = HashMap::new();
+            for label in &detected {
+                let (name, confidence) = resolve_speaker(
+                    label,
+                    spk_map.get(label).map(String::as_str),
+                    &candidate_speakers,
+                    (total_chunks > 1).then_some(idx + 1),
+                );
+                if !candidate_speakers.is_empty() {
+                    match confidence {
+                        Confidence::Confirmed => high_confidence += 1,
+                        Confidence::Likely => medium_confidence += 1,
+                        Confidence::Unconfirmed => unconfirmed += 1,
+                    }
+                    ordered_map.push((speaker_name(label), name.clone()));
+                }
+                names.insert(label.as_str(), name);
+            }
+
+            // Keep raw timed spans for captions. Group prose within each part
+            // before merging confirmed speakers across adjacent parts.
+            for turn in &mut turns {
+                turn.speaker = names[turn.speaker.as_str()].clone();
+            }
         }
         let chunk_merged = merge_consecutive_turns(&turns, &HashMap::new());
         parts.push(PartSection {
@@ -295,6 +308,9 @@ async fn finish_transcript(
             .flat_map(|part| part.turns.iter().cloned())
             .collect()
     };
+    let attribution_note = speaker_timeline.as_ref().map(|_| {
+        "Matched to X's active-microphone record. \"(unsure, H:MM:SS)\" marks overlaps or unclear mic windows."
+    });
     let meta = NamedTranscriptMeta {
         title: &title,
         source: &source,
@@ -304,6 +320,7 @@ async fn finish_transcript(
         high_confidence,
         medium_confidence,
         unconfirmed,
+        attribution_note,
     };
     let render_turns = match cfg.format {
         OutputFormat::Srt | OutputFormat::Vtt => &all_turns,
@@ -560,6 +577,7 @@ mod tests {
             title: "A long recording".into(),
             audio: None,
             candidate_speakers: vec![],
+            speaker_timeline: None,
             index: Some(open_index(&db_path).unwrap()),
             warnings: vec![],
         };
