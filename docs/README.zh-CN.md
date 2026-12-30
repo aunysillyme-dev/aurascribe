@@ -7,12 +7,12 @@
   <img alt="AuraScribe" src="readme/wordmark-dark.svg" width="960" height="96">
 </picture>
 
-**一个开源、快速的全能音视频转写与歌词打轴工具：** 在浏览器、单文件 Rust 命令行（macOS / Linux / Windows）或 MCP 客户端里，将音视频、YouTube、X Spaces 和歌曲转成带说话人姓名的 Markdown、同步 `.lrc`/`.srt` 歌词，并支持本地 SQLite 毫秒级混合检索。自带 Gemini API Key，无需账号，无需订阅。
+**一个开源、快速的全能音视频转写与歌词打轴工具：** 在浏览器、单文件 Rust 命令行（macOS / Linux / Windows）或 MCP 客户端里，将音视频、YouTube、已录制的 X Spaces 和歌曲转成带说话人姓名的 Markdown、同步 `.lrc`/`.srt` 歌词，并支持本地 SQLite 毫秒级混合检索。自带 Gemini API Key，无需账号，无需订阅。
 
 [打开网页版（一键试玩示例）](https://aurascribe.aunysillyme.dev) · [安装 CLI](#安装与快速上手) · [歌曲歌词同步](#歌曲歌词与-lrc-打轴) · [AI Agent 插件](#ai-agent-与-mcp-插件)
 
 <p align="center">
-  <img src="screenshots/web-speech.png" alt="AuraScribe 网页版：3D 声谱可视化、说话人姓名转写、一键导出与播放器" width="880">
+  <img src="screenshots/web-speech.png" alt="AuraScribe 网页版：标注说话人姓名和时间的转写，以及由两位说话人声音塑造的 3D 双股造型" width="880">
 </p>
 
 ## 为什么做 AuraScribe
@@ -30,7 +30,7 @@
 
 | 同步歌词（`.lrc` / `.srt` / 点击跳转） | 本地毫秒级检索与说话人过滤 |
 | :---: | :---: |
-| <img src="screenshots/web-lyrics.png" alt="AuraScribe 同步歌词界面，显示 BPM、调性、情绪和当前高亮歌词行"> | <img src="screenshots/web-search.png" alt="AuraScribe 转写检索界面，高亮匹配关键词并支持一键跳转播放"> |
+| <img src="screenshots/web-lyrics.png" alt="AuraScribe 逐行计时界面，播放时高亮当前行"> | <img src="screenshots/web-search.png" alt="AuraScribe 转写检索界面，高亮匹配的词，并显示说话人和时间"> |
 
 ## 安装与快速上手
 

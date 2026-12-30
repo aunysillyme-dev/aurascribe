@@ -16,12 +16,12 @@
 [![Downloads](https://img.shields.io/github/downloads/aunysillyme-dev/aurascribe/total?style=flat-square&label=downloads&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://github.com/aunysillyme-dev/aurascribe/releases)
 [![Open in Codespaces](https://img.shields.io/badge/codespaces-try%20now-0E1712?style=flat-square&labelColor=0E1712&color=0E1712&logo=github&logoColor=3DF07A)](https://codespaces.new/aunysillyme-dev/aurascribe?quickstart=1)
 
-**One fast, open-source tool for speaker-named transcripts, synced song lyrics, audio Q&A, and local SQLite search.** Drop any audio, video, YouTube link, or X Space and work in your browser, terminal (macOS, Linux, Windows), or MCP client with your own Gemini API key.
+**One fast, open-source tool for speaker-named transcripts, synced song lyrics, audio Q&A, and local SQLite search.** Drop any audio, video, YouTube link, or recorded X Space and work in your browser, terminal (macOS, Linux, Windows), or MCP client with your own Gemini API key.
 
 [Open Web App (Try Sample)](https://aurascribe.aunysillyme.dev) · [Install CLI](#install) · [Song Lyrics](#song-lyrics) · [AI Agent Plugins](#ai-agent-plugins) · [Caption Formats](docs/formats.md)
 
 <p align="center">
-  <img src="docs/screenshots/web-speech.png" alt="AuraScribe web app showing a speaker-named transcript with live 3D audio spectrum, one-click exports, and playback dock" width="880">
+  <img src="docs/screenshots/web-speech.png" alt="AuraScribe web app showing a transcript with each speaker named and timed, beside two 3D strands shaped by their voices" width="880">
 </p>
 
 ## Why AuraScribe
@@ -39,7 +39,7 @@ I kept switching between local Whisper scripts for files, paid transcription app
 
 | Synced song lyrics (`.lrc`, `.srt`, click-to-seek) | Instant transcript & speaker search |
 | :---: | :---: |
-| <img src="docs/screenshots/web-lyrics.png" alt="AuraScribe synced song lyrics with BPM, key, mood, and active line highlight"> | <img src="docs/screenshots/web-search.png" alt="AuraScribe transcript search with highlighted SQLite match and speaker jump"> |
+| <img src="docs/screenshots/web-lyrics.png" alt="AuraScribe timed lines with the current line highlighted during playback"> | <img src="docs/screenshots/web-search.png" alt="AuraScribe transcript search with the matching word highlighted, its speaker and its time"> |
 
 ### Try in 10 seconds (Browser)
 

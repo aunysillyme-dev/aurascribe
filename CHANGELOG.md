@@ -6,6 +6,7 @@ All notable changes to AuraScribe are documented in this file.
 
 ### Fixed
 - In the web app, answers and searches stay when you go back to the home page.
+- In the web app, the selected tab no longer shows a thin line down its side on screens with fractional scaling.
 
 ### Removed
 - The web app no longer downloads X Spaces or asks for a GetXAPI key. Choose a recording file instead.
