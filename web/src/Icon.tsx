@@ -21,12 +21,8 @@ const icons = {
 
 export type IconName = keyof typeof icons
 
-/** The split A: two voices, joined by a sound wave. public/favicon.svg uses the same shapes. */
 export function Logo() {
-  return <svg className="logo" viewBox="0 0 64 56" aria-hidden="true">
-    <path fill="#ff7f6b" d="M26.5 2H38L14 54H1.5Z" />
-    <path fill="#9cdccf" d="M40.7 6.5L63 54H50.5L34.6 19.5ZM28.67 30.42C29.99 30.57 31.31 31.46 32.63 32.7C33.96 33.95 35.28 35.51 36.6 36.71C37.92 37.92 39.24 38.73 40.57 38.8C41.89 38.86 43.21 38.18 44.53 37.04C45.86 35.9 47.18 34.35 48.5 33.05L48.5 41.85C46.81 43.52 45.11 45.58 43.42 46.69C41.72 47.8 40.03 47.87 38.33 46.85C36.64 45.83 34.95 43.8 33.25 42.1C31.56 40.4 29.86 39.16 28.17 39.2C26.47 39.24 24.78 40.55 23.08 42.27Z" />
-  </svg>
+  return <img className="logo" src="/favicon.svg?v=84eba737" width="27" height="32" alt="" />
 }
 
 export function Icon({ name }: { name: IconName }) {

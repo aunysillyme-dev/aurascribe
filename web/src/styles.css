@@ -64,7 +64,7 @@ header {
 header button, header a { display: inline-flex; align-items: center; gap: 9px; min-height: 44px; font-weight: 600; font-size: 15px; color: var(--soft); white-space: nowrap; }
 header a { text-decoration: none; }
 header .brand { font-size: 18px; font-weight: 700; color: var(--ink); }
-.logo { width: 27px; height: 24px; }
+.logo { display: block; flex: none; object-fit: contain; }
 nav { display: flex; gap: 26px; }
 /* An inset shadow leaves a thin line down the side on screens with fractional scaling. */
 nav [aria-current] { color: var(--ink); background: linear-gradient(var(--ink), var(--ink)) 0 100% / 100% 3px no-repeat; }
